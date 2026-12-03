@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -480,6 +481,33 @@ def fmt_ieee(hexstr):
 
 
 # ---------------------------------------------------------------------------
+# v1.0.10: jedna nazwa wszedzie (jak zigbee2mqtt): kafelek = temat MQTT = urzadzenie w HA
+# ---------------------------------------------------------------------------
+def default_name(ieee):
+    """Nazwa domyslna = adres IEEE w zapisie zigbee2mqtt, np. 0xa49e69fffe490ffb."""
+    return "0x" + ieee.replace(":", "").lower()
+
+
+def topic_name(name):
+    """Czesc tematu MQTT z nazwy: bez znakow wieloznacznych + # i bez / na brzegach."""
+    t = (name or "").replace("+", "_").replace("#", "_").strip().strip("/")
+    return t or "_"
+
+
+_PL = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
+
+
+def ascii_slug(s):
+    """Nazwa -> czesc ID encji HA: male litery ASCII, cyfry i pojedyncze _ (ł -> l itd.)."""
+    s = unicodedata.normalize("NFKD", (s or "").translate(_PL))
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    out = "".join(c if (c.isascii() and c.isalnum()) else "_" for c in s)
+    while "__" in out:
+        out = out.replace("__", "_")
+    return out.strip("_") or "engo"
+
+
+# ---------------------------------------------------------------------------
 # Magazyn stanu urzadzen
 # ---------------------------------------------------------------------------
 class Registry:
@@ -506,6 +534,55 @@ class Registry:
                 self.names = json.load(f) or {}
         except Exception:
             pass
+        # v1.0.10: dawna nazwa domyslna "Nieznane xx:yy:zz" zapisana przez ✎ -> nowa domyslna 0x...
+        self.names = {k: v for k, v in self.names.items()
+                      if v and not (v.startswith("Nieznane ") and k.endswith(v[9:]))}
+        # v1.0.10: urzadzenia i ostatnie odczyty w /data - restart dodatku ich nie kasuje
+        self.devices_file = os.path.join(os.path.dirname(self.names_file) or ".", "devices.json")
+        self.load_devices()
+
+    def _name(self, ieee):
+        return self.name_for(ieee) or default_name(ieee)
+
+    def load_devices(self):
+        try:
+            with open(self.devices_file, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            print(f"[urzadzenia] nie moge odczytac {self.devices_file}: {e}", file=sys.stderr)
+            return
+        for ieee, d in (data.get("devices") or {}).items():
+            if not isinstance(d, dict) or len(ieee) != 16:
+                continue
+            d["raw_dps"] = {int(k): v for k, v in (d.get("raw_dps") or {}).items()
+                            if str(k).isdigit()}
+            d.setdefault("sensors", {})
+            d.setdefault("first_seen", time.time())
+            d["ieee"] = fmt_ieee(ieee)
+            d["name"] = self._name(ieee)
+            self.devices[ieee] = d
+        for s, ieee in (data.get("short2ieee") or {}).items():
+            try:
+                self.short2ieee[int(s)] = ieee
+            except ValueError:
+                pass
+        print(f"[urzadzenia] wczytano {len(self.devices)} urzadzen z {self.devices_file}",
+              file=sys.stderr)
+
+    def save_devices(self):
+        with self.lock:
+            data = {"saved": time.time(),
+                    "devices": json.loads(json.dumps(self.devices)),
+                    "short2ieee": {str(k): v for k, v in self.short2ieee.items()}}
+        tmp = self.devices_file + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self.devices_file)
+        except Exception as e:
+            print(f"[urzadzenia] nie moge zapisac {self.devices_file}: {e}", file=sys.stderr)
 
     def learn(self, short, ieee):
         """v1.0.8: zapamietuje krotki adres -> IEEE; urzadzenie tymczasowe (IEEE nieznany)
@@ -520,7 +597,7 @@ class Registry:
                 d = self.devices.get(ieee)
                 if d is None:
                     t["ieee"] = fmt_ieee(ieee)
-                    t["name"] = self.name_for(ieee) or f"Nieznane {fmt_ieee(ieee)[-8:]}"
+                    t["name"] = self._name(ieee)
                     self.devices[ieee] = t
                 else:
                     for k in ("sensors", "raw_dps", "clusters"):
@@ -534,9 +611,19 @@ class Registry:
         return self.names.get(f) or self.cfg["devices"].get(f)
 
     def rename(self, ieee_fmt, name):
-        """v1.0.8: zmiana nazwy z pulpitu; pusta nazwa = powrot do nazwy z konfiguracji/domyslnej."""
+        """v1.0.8: zmiana nazwy z pulpitu; pusta nazwa = powrot do nazwy z konfiguracji/domyslnej.
+        v1.0.10: zwraca (kopia urzadzenia, dawna nazwa, blad); nazwa musi byc unikalna
+        (jest tematem MQTT engo/<nazwa>)."""
         name = (name or "").strip()[:60]
+        ieee = ieee_fmt.replace(":", "").lower()
         with self.lock:
+            d = self.devices.get(ieee)
+            if d is None:
+                return None, None, "nie znam urzadzenia " + ieee_fmt
+            new = name or self.cfg["devices"].get(ieee_fmt) or default_name(ieee)
+            for k, o in self.devices.items():
+                if k != ieee and topic_name(o.get("name")) == topic_name(new):
+                    return None, None, f"nazwa „{new}” jest juz uzywana przez {o['ieee']}"
             if name:
                 self.names[ieee_fmt] = name
             else:
@@ -546,12 +633,11 @@ class Registry:
                     json.dump(self.names, f, ensure_ascii=False, indent=1)
             except Exception as e:
                 print(f"[nazwy] nie moge zapisac {self.names_file}: {e}", file=sys.stderr)
-            for d in self.devices.values():
-                if d["ieee"] == ieee_fmt:
-                    d["name"] = (self.names.get(ieee_fmt) or self.cfg["devices"].get(ieee_fmt)
-                                 or f"Nieznane {ieee_fmt[-8:]}")
-                    return json.loads(json.dumps(d))
-        return None
+            old = d["name"]
+            d["name"] = new
+            dev = json.loads(json.dumps(d))
+        self.save_devices()
+        return dev, old, None
 
     def _classify(self, d):
         """Zwraca typ urzadzenia na podstawie adresu i DP: thermostat/coordinator/button/router."""
@@ -572,7 +658,7 @@ class Registry:
             if d is None:
                 d = {
                     "ieee": fmt_ieee(ieee),
-                    "name": self.name_for(ieee) or f"Nieznane {fmt_ieee(ieee)[-8:]}",
+                    "name": self._name(ieee),
                     "short": f"0x{srcn:04x}",
                     "first_seen": time.time(),
                     "sensors": {},
@@ -644,6 +730,7 @@ class Registry:
                 dd = json.loads(json.dumps(d))
                 dd["last_seen_ago"] = round(time.time() - d.get("last_seen", d["first_seen"]), 1)
                 dd["type"] = self._classify(d)
+                dd["topic"] = f"{self.cfg['mqtt'].get('base_topic', 'engo')}/{topic_name(d['name'])}"
                 devs.append(dd)
             order = {"coordinator": 0, "thermostat": 1, "router": 2, "button": 3}
             devs.sort(key=lambda x: (order.get(x["type"], 9), x["name"]))
@@ -654,6 +741,8 @@ class Registry:
                 "uptime": round(time.time() - self.started, 0),
                 "channel": self.cfg["channel"],
                 "pan_id": self.cfg["pan_id"],
+                "base_topic": self.cfg["mqtt"].get("base_topic", "engo"),
+                "mqtt": bool(self.cfg["mqtt"].get("enabled")),
             }
             return {"devices": devs, "health": health}
 
@@ -667,6 +756,9 @@ class MqttBridge:
         self.enabled = self.cfg.get("enabled")
         self.client = None
         self._announced = set()
+        self._cfg_topics = set()     # v1.0.10: tematy discovery engo_* zastane na brokerze
+        self._legacy_done = set()    # v1.0.10: wyczyszczone tematy stanu z wersji < 1.0.10
+        self._lock = threading.Lock()
         if not self.enabled:
             return
         try:
@@ -688,7 +780,20 @@ class MqttBridge:
                   f"{'OK' if ok else 'BLAD ' + str(rc)}", file=sys.stderr)
             if ok:
                 self._announced.clear()   # po ponownym polaczeniu wyslij discovery jeszcze raz
+                # v1.0.10: poznaj wszystkie konfiguracje encji engo_* (takze stare/bledne),
+                # zeby "Aktualizuj ID encji" mogl je usunac
+                client.subscribe(f"{self.cfg['discovery_prefix']}/+/+/config")
+
+        def _on_message(client, userdata, msg):
+            parts = msg.topic.split("/")
+            if len(parts) >= 3 and parts[-2].startswith("engo_"):
+                with self._lock:
+                    if msg.payload:
+                        self._cfg_topics.add(msg.topic)
+                    else:
+                        self._cfg_topics.discard(msg.topic)
         self.client.on_connect = _on_connect
+        self.client.on_message = _on_message
         if self.cfg.get("username"):
             self.client.username_pw_set(self.cfg["username"], self.cfg.get("password", ""))
         self.client.connect_async(self.cfg["host"], int(self.cfg.get("port", 1883)), 60)
@@ -702,13 +807,40 @@ class MqttBridge:
         pre = f"engo_{self._slug(dev['ieee'])}_"
         self._announced = {u for u in self._announced if not u.startswith(pre)}
 
+    def clear_topic(self, topic):
+        """v1.0.10: usuwa zachowana (retained) wiadomosc z tematu."""
+        if self.enabled and self.client and topic:
+            self.client.publish(topic, b"", retain=True)
+
+    def remove_entities(self, dev):
+        """v1.0.10: usuwa z HA wszystkie encje urzadzenia (pusta konfiguracja discovery) -
+        takze stare/bledne (dp_44 itd.), ktorych juz nie ma w biezacych odczytach."""
+        if not self.enabled or not self.client:
+            return 0
+        node = self._slug(dev["ieee"])
+        disc = self.cfg["discovery_prefix"]
+        with self._lock:
+            topics = {t for t in self._cfg_topics if t.split("/")[-2].startswith(f"engo_{node}_")}
+        for key, s in dev.get("sensors", {}).items():
+            comp = "binary_sensor" if isinstance(s["value"], bool) else "sensor"
+            topics.add(f"{disc}/{comp}/engo_{node}_{key}/config")
+        for t in sorted(topics):
+            self.client.publish(t, b"", retain=True)
+        self.forget(dev)
+        return len(topics)
+
     def publish_device(self, dev):
         if not self.enabled or not self.client:
             return
         base = self.cfg["base_topic"]
         disc = self.cfg["discovery_prefix"]
         node = self._slug(dev["ieee"])
-        state_topic = f"{base}/{node}/state"
+        # v1.0.10: temat jak w zigbee2mqtt: engo/<nazwa urzadzenia> (domyslnie engo/0x<ieee>)
+        state_topic = f"{base}/{topic_name(dev['name'])}"
+        dev_slug = ascii_slug(dev["name"])
+        if node not in self._legacy_done:
+            self._legacy_done.add(node)
+            self.clear_topic(f"{base}/{node}/state")   # temat z wersji < 1.0.10
         # discovery raz na sensor
         for key, s in dev["sensors"].items():
             uid = f"engo_{node}_{key}"
@@ -718,6 +850,9 @@ class MqttBridge:
                     # v1.0.8: sama etykieta - HA sam dokleja nazwe urzadzenia
                     "name": s["label"],
                     "unique_id": uid,
+                    # v1.0.10: ID encji przy jej tworzeniu: <nazwa urzadzenia>_<parametr>;
+                    # dla istniejacych encji HA to pomija (zmiana tylko przez usuniecie)
+                    "default_entity_id": f"{comp}.{dev_slug}_{ascii_slug(key)}",
                     "state_topic": state_topic,
                     "value_template": "{{ value_json.%s }}" % key,
                     "device": {
@@ -799,6 +934,19 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
  .st{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle}
  .st.ok{background:var(--ok)} .st.old{background:var(--warn)} .st.dead{background:var(--bad)}
  .badge{font-size:10px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut)}
+ /* v1.0.10: okno zmiany nazwy */
+ .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:20;padding-top:12vh}
+ .dlg{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(460px,94vw);box-shadow:0 10px 40px rgba(0,0,0,.5)}
+ .dlg h3{margin:0;padding:14px 16px;font-size:15px;border-bottom:1px solid var(--line)}
+ .dlg .bd{padding:14px 16px;display:flex;flex-direction:column;gap:10px;font-size:13px}
+ .dlg label{color:var(--mut);font-size:12px}
+ .dlg input[type=text]{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:8px 11px;font-size:14px}
+ .dlg .cb{display:flex;gap:8px;align-items:center;color:var(--txt);font-size:13px;cursor:pointer}
+ .dlg .prev{font-size:12px;color:var(--mut);font-family:ui-monospace,Menlo,Consolas,monospace}
+ .dlg .prev b{color:var(--txt);font-weight:600}
+ .dlg .wn{display:none;font-size:12px;background:#3b220b;color:#fcd9a6;border:1px solid #6b4312;border-radius:8px;padding:7px 9px}
+ .dlg .err{color:var(--bad);font-size:12.5px}
+ .dlg .ft{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}
 </style></head><body>
 <header>
  <div class="brand">🐝 ENGO ZigBee</div>
@@ -812,6 +960,21 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
 </header>
 <div class="warn" id="warn"></div>
 <div class="grid" id="grid"></div>
+<div class="modal" id="rn" onclick="if(event.target===this)closeRn()"><div class="dlg">
+ <h3>Zmień nazwę urządzenia <span id="rn_t" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:500"></span></h3>
+ <div class="bd">
+  <label for="rn_in">Przyjazna nazwa</label>
+  <input type="text" id="rn_in" maxlength="60" oninput="rnPrev()" onkeydown="nameKey(event)" placeholder="pusta = adres 0x… (nazwa domyślna)">
+  <label class="cb"><input type="checkbox" id="rn_ha" onchange="rnPrev()"> Aktualizuj ID encji Home Assistant</label>
+  <div class="prev" id="rn_p"></div>
+  <div class="wn" id="rn_w">Encje urządzenia zostaną usunięte z HA i utworzone od nowa z ID z nowej nazwy
+   (usuwa też stare, niepotrzebne encje). Historia zostaje pod starymi ID; obszar urządzenia i karty
+   pulpitu z encjami trzeba ustawić / poprawić ponownie.</div>
+  <div class="err" id="rn_err"></div>
+ </div>
+ <div class="ft"><button class="btn" style="background:#475569" onclick="closeRn()">Anuluj</button>
+  <button class="btn" onclick="saveName()">Zapisz</button></div>
+</div></div>
 <script>
 const ICON={coordinator:'🛜',thermostat:'🌡️',router:'📶',button:'🔘'};
 const TYPEPL={coordinator:'koordynator',thermostat:'termostat',router:'router/listwa',button:'przycisk'};
@@ -824,14 +987,42 @@ function bars(lqi){ // 0..255 -> 4 slupki
 function stCls(a){return a==null?'dead':a<120?'ok':a<600?'old':'dead';}
 function val(s){return s? (s.value+(s.unit||'')) : '—';}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-let EDIT=null; // v1.0.8: ieee edytowanego urzadzenia (wstrzymuje odswiezanie kafelkow)
-function editName(ieee){EDIT=ieee;render();const i=document.getElementById('nm_in');if(i){i.focus();i.select();}}
-async function saveName(ieee){
- const v=(document.getElementById('nm_in')||{}).value||'';
- try{await fetch('api/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ieee:ieee,name:v})});}catch(e){console.error(e);}
- EDIT=null;tick();
+let EDIT=null; // ieee urzadzenia w oknie zmiany nazwy (wstrzymuje odswiezanie kafelkow)
+// v1.0.10: okno zmiany nazwy jak w zigbee2mqtt (+ "Aktualizuj ID encji Home Assistant")
+function editName(ieee){
+ const d=DATA.devices.find(x=>x.ieee===ieee); if(!d)return; EDIT=ieee;
+ document.getElementById('rn_t').textContent=d.ieee;
+ const i=document.getElementById('rn_in'); i.value=d.name;
+ document.getElementById('rn_ha').checked=false;
+ document.getElementById('rn_err').textContent='';
+ document.getElementById('rn_ha').disabled=!DATA.health.mqtt;
+ rnPrev(); document.getElementById('rn').style.display='flex'; i.focus(); i.select();
 }
-function nameKey(ev,ieee){if(ev.key==='Enter')saveName(ieee);if(ev.key==='Escape'){EDIT=null;render();}}
+function slugHA(s){const m={'ą':'a','ć':'c','ę':'e','ł':'l','ń':'n','ó':'o','ś':'s','ź':'z','ż':'z'};
+ return (s.toLowerCase().replace(/[ąćęłńóśźż]/g,c=>m[c]).normalize('NFKD').replace(/[\\u0300-\\u036f]/g,'')
+  .replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,''))||'engo';}
+function rnPrev(){
+ const d=DATA.devices.find(x=>x.ieee===EDIT); const v=document.getElementById('rn_in').value.trim();
+ const nm=v||('0x'+(EDIT||'').replace(/:/g,''));
+ const t=(nm.replace(/[+#]/g,'_').replace(/^\\/+|\\/+$/g,''))||'_';
+ const ha=document.getElementById('rn_ha').checked;
+ const k=d&&d.sensors?Object.keys(d.sensors):[]; const ex=k.includes('temperature')?'temperature':(k[0]||'temperature');
+ document.getElementById('rn_p').innerHTML='Temat MQTT: <b>'+esc((DATA.health.base_topic||'engo')+'/'+t)+'</b>'+
+  (ha?'<br>ID encji, np.: <b>sensor.'+esc(slugHA(nm)+'_'+slugHA(ex))+'</b>':'');
+ document.getElementById('rn_w').style.display=ha?'block':'none';
+}
+function closeRn(){EDIT=null;document.getElementById('rn').style.display='none';render();}
+async function saveName(){
+ const ieee=EDIT, v=document.getElementById('rn_in').value, ha=document.getElementById('rn_ha').checked;
+ try{
+  const r=await fetch('api/rename',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ieee:ieee,name:v,update_ha:ha})});
+  const j=await r.json();
+  if(!j.ok){document.getElementById('rn_err').textContent='⚠ '+(j.error||'błąd zapisu');return;}
+ }catch(e){document.getElementById('rn_err').textContent='⚠ '+e;return;}
+ closeRn();tick();
+}
+function nameKey(ev){if(ev.key==='Enter')saveName();if(ev.key==='Escape')closeRn();}
 // v1.0.9: rozwiniete sekcje kafelkow (przetrwaja odswiezanie co 3 s i przeladowanie strony)
 let OPEN=new Set(); try{OPEN=new Set(JSON.parse(localStorage.getItem('engo_open')||'[]'));}catch(e){}
 function tog(el){const k=el.dataset.k; if(el.open)OPEN.add(k); else OPEN.delete(k);
@@ -855,11 +1046,7 @@ function render(){
   }
   const cl=d.clusters||{}; let clh='';
   for(const c in cl){clh+=`${c} ${esc(cl[c].name||'')} ×${cl[c].n}: ${esc(cl[c].last||'')}\n`;}
-  const nmHtml = EDIT===d.ieee
-    ? `<input id="nm_in" class="search" style="min-width:0;width:100%;margin:0" value="${esc(d.name)}" onkeydown="nameKey(event,'${d.ieee}')">
-       <div style="margin-top:5px;display:flex;gap:6px"><button class="btn" onclick="saveName('${d.ieee}')">Zapisz</button>
-       <button class="btn" style="background:#475569" onclick="EDIT=null;render()">Anuluj</button></div>`
-    : `<div class="nm">${esc(d.name)} <span title="Zmień nazwę" style="cursor:pointer;color:var(--mut);font-size:13px" onclick="editName('${d.ieee}')">✎</span></div>`;
+  const nmHtml = `<div class="nm">${esc(d.name)} <span title="Zmień nazwę" style="cursor:pointer;color:var(--mut);font-size:13px" onclick="editName('${d.ieee}')">✎</span></div>`;
   const model = (d.model||d.manufacturer)? ` · ${esc([d.manufacturer,d.model].filter(Boolean).join(' '))}`:'';
   const big = (temp||set)? `<div class="big">
      <div class="b"><div class="v">${temp?temp.value+'°':'—'}</div><div class="l">temp. bieżąca</div></div>
@@ -867,7 +1054,7 @@ function render(){
   g.innerHTML+=`<div class="card">
     <div class="chead">
       <div class="ic">${ICON[d.type]||'❓'}</div>
-      <div style="flex:1;min-width:0">${nmHtml}<div class="mt">${d.ieee} · ${d.short}${model}</div></div>
+      <div style="flex:1;min-width:0">${nmHtml}<div class="mt">${d.ieee} · ${d.short}${model}</div><div class="mt" title="temat MQTT">${esc(d.topic||'')}</div></div>
       <div class="sig"><div class="bars">${bars(d.lqi)}</div><div class="sigtxt">${d.lqi!=null?('LQI '+d.lqi):''}${d.rssi!=null?(' · '+d.rssi+'dBm'):''}</div></div>
     </div>
     ${big}
@@ -916,11 +1103,12 @@ def make_handler(registry, on_rename=None):
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 req = json.loads(self.rfile.read(min(n, 4096)).decode("utf-8") or "{}")
-                dev = registry.rename(str(req.get("ieee", "")), str(req.get("name", "")))
+                dev, old, err = registry.rename(str(req.get("ieee", "")), str(req.get("name", "")))
                 if dev and on_rename:
-                    on_rename(dev)
-                body = json.dumps({"ok": bool(dev)}).encode("utf-8")
-                self.send_response(200 if dev else 404)
+                    on_rename(dev, old, bool(req.get("update_ha")))
+                body = json.dumps({"ok": bool(dev), "error": err,
+                                   "name": dev and dev["name"]}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200 if dev else 409)
             except Exception as e:
                 body = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
                 self.send_response(400)
@@ -1158,15 +1346,39 @@ def run(cfg, source):
     mqtt = MqttBridge(cfg)
 
     # serwer WWW w tle
-    def on_rename(dev):
-        # nowa nazwa -> ponowne discovery MQTT (HA zaktualizuje nazwe urzadzenia i encji)
-        print(f"[nazwy] {dev['ieee']} -> {dev['name']}", file=sys.stderr)
-        if dev.get("sensors"):
+    def on_rename(dev, old_name, update_ha=False):
+        # nowa nazwa -> nowy temat engo/<nazwa> i ponowne discovery MQTT (nazwa urzadzenia w HA).
+        # v1.0.10: update_ha (jak "Aktualizuj ID encji Home Assistant" w zigbee2mqtt):
+        # encje usuwane z HA i tworzone od nowa z ID z nowej nazwy.
+        print(f"[nazwy] {dev['ieee']}: {old_name} -> {dev['name']}"
+              f"{' (nowe ID encji HA)' if update_ha else ''}", file=sys.stderr)
+        base = cfg["mqtt"].get("base_topic", "engo")
+
+        def work():
             try:
-                mqtt.forget(dev)
-                mqtt.publish_device(dev)
+                if old_name and topic_name(old_name) != topic_name(dev["name"]):
+                    mqtt.clear_topic(f"{base}/{topic_name(old_name)}")
+                if update_ha:
+                    n = mqtt.remove_entities(dev)
+                    print(f"[mqtt] usunieto {n} encji urzadzenia {dev['ieee']} - tworze od nowa",
+                          file=sys.stderr)
+                    time.sleep(3)          # HA musi najpierw usunac stare encje
+                else:
+                    mqtt.forget(dev)
+                if dev.get("sensors"):
+                    with reg.lock:
+                        cur = json.loads(json.dumps(
+                            reg.devices.get(dev["ieee"].replace(":", ""), dev)))
+                    mqtt.publish_device(cur)
             except Exception as e:
                 print("[mqtt] blad:", e, file=sys.stderr)
+        threading.Thread(target=work, daemon=True).start()
+
+    def saver():
+        while True:
+            time.sleep(60)
+            reg.save_devices()
+    threading.Thread(target=saver, daemon=True).start()
 
     srv = ThreadingHTTPServer((cfg["web_host"], int(cfg["web_port"])), make_handler(reg, on_rename))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -1264,7 +1476,7 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
-        print("[start] ENGO ZigBee Bridge 1.0.9", file=sys.stderr)
+        print("[start] ENGO ZigBee Bridge 1.0.10", file=sys.stderr)
         usb_check()
         run(cfg, frames_from_whsniff(cfg))
 

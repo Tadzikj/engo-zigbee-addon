@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+names.json
+devices.json
+devices.json.tmp

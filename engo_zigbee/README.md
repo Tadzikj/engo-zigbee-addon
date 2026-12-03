@@ -25,9 +25,19 @@ Odszyfrowuje ruch kluczem sieci i:
 - **network_key** — klucz sieci (32 znaki hex). **Nie jest wpisany w repozytorium** – wpisz go tutaj
   (bez klucza dodatek się nie uruchomi). Jeśli odczyty znikną → patrz niżej.
 
-## Nazwy urządzeń (od 1.0.8)
-Na kafelku kliknij **✎** obok nazwy, wpisz nazwę i **Zapisz** (Enter). Nazwa zapisuje się w dodatku
-(przetrwa restart) i trafia do HA. Pusta nazwa = powrót do nazwy z `device_names` / domyślnej.
+## Nazwy urządzeń (od 1.0.8, od 1.0.10 jak w zigbee2mqtt)
+Jedna nazwa wszędzie: kafelek = temat MQTT `engo/<nazwa>` = nazwa urządzenia w HA.
+Domyślnie nazwą jest adres, np. `0xa49e69fffe490ffb` (temat `engo/0xa49e69fffe490ffb`).
+Na kafelku kliknij **✎** – okno „Zmień nazwę urządzenia”: **Przyjazna nazwa** i pole
+**Aktualizuj ID encji Home Assistant**:
+- bez zaznaczenia – zmienia się nazwa urządzenia w HA i temat MQTT, ID encji zostają;
+- z zaznaczeniem – encje urządzenia są usuwane z HA i tworzone od nowa z ID z nowej nazwy
+  (np. `sensor.salon_temperature`); usuwa to też stare, niepotrzebne encje. Historia zostaje pod
+  starymi ID, obszar urządzenia i karty pulpitu trzeba poprawić.
+
+Nazwa musi być unikalna. Pusta nazwa = powrót do nazwy z `device_names` / domyślnej.
+Od 1.0.10 lista urządzeń i ostatnie odczyty zapisują się w `/data/devices.json` (co 60 s) –
+restart dodatku ich nie kasuje.
 
 ## Co słyszy sniffer
 Sniffer odbiera tylko to, co **nadano w jego zasięgu radiowym**. Ramki z dalszych urządzeń są
