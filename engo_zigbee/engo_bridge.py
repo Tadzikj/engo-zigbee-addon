@@ -306,6 +306,10 @@ class Registry:
         self.last_decrypt_ok = 0.0
         self.frames_total = 0
         self.frames_crc_ok = 0          # v1.0.5: ramki z poprawna suma kontrolna
+        # v1.0.6: co slychac na kanale - PAN ramek danych, numer klucza NWK, probki ramek
+        self.pan_seen = defaultdict(int)
+        self.kseq_seen = defaultdict(int)
+        self.samples = []
         self.frames_decrypted = 0
         self.started = time.time()
 
@@ -746,6 +750,36 @@ def usb_check():
               file=sys.stderr)
 
 
+def sniff_stats(reg, m):
+    """v1.0.6: liczy PAN ramek danych 802.15.4 i numer klucza NWK (key sequence);
+    pierwsze 6 ramek zapisuje jako probki hex do logu (sprawdzenie ukladu ramek z whsniff)."""
+    try:
+        with reg.lock:
+            if reg.frames_crc_ok <= 6:
+                reg.samples.append(f"dl {len(m)} B: {m[:40].hex(' ')}")
+        ft, i = parse_802154_hdr(m)
+        if ft != 1 or len(m) < 5:
+            return
+        pan = m[3] | (m[4] << 8)
+        p = m[i:]
+        ks = None
+        if len(p) >= 8:
+            nfc = p[0] | (p[1] << 8)
+            if (nfc >> 9) & 1:
+                j = 8 + (8 if (nfc >> 11) & 1 else 0) + (8 if (nfc >> 12) & 1 else 0)
+                if (nfc >> 10) & 1 and j < len(p):
+                    j += 1 + 2 * p[j] + 1
+                aux = p[j:]
+                if len(aux) > 14 and (aux[0] >> 3) & 3 == 1:
+                    ks = aux[13]
+        with reg.lock:
+            reg.pan_seen[pan] += 1
+            if ks is not None:
+                reg.kseq_seen[ks] += 1
+    except Exception:
+        pass
+
+
 def status_loop(reg, every=60):
     """Co `every` s jedna linia stanu; podpowiedz, gdy ramki sa, a nic sie nie odszyfrowuje."""
     while True:
@@ -756,6 +790,17 @@ def status_loop(reg, every=60):
                        if "temperature" in d.get("sensors", {}))
         line = (f"[stan] ramki {reg.frames_total} | CRC OK {reg.frames_crc_ok} | "
                 f"odszyfr. {reg.frames_decrypted} | urzadzen {n_dev} (z temp. {n_th})")
+        with reg.lock:
+            pans = sorted(reg.pan_seen.items(), key=lambda x: -x[1])[:4]
+            ks = sorted(reg.kseq_seen.items(), key=lambda x: -x[1])[:4]
+            smp = list(reg.samples)
+            reg.samples.clear()
+        if pans:
+            line += " | PAN: " + ", ".join(f"0x{p:04x}={n}" for p, n in pans)
+        if ks:
+            line += " | nr klucza: " + ", ".join(f"{k}={n}" for k, n in ks)
+        for s in smp:
+            print(f"[probka] {s}", file=sys.stderr)
         if reg.frames_total == 0:
             line += " -> brak ramek z sniffera (USB / firmware / whsniff)"
         elif reg.frames_crc_ok > 20 and reg.frames_decrypted == 0:
@@ -798,6 +843,7 @@ def run(cfg, source):
         if not crc_ok:
             continue   # pomijamy ramki z bledna suma kontrolna (szum/zaklocenia)
         reg.frames_crc_ok += 1
+        sniff_stats(reg, m)
         r = decrypt_nwk(m, key)
         if not r:
             continue
@@ -848,7 +894,7 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
-        print("[start] ENGO ZigBee Bridge 1.0.5", file=sys.stderr)
+        print("[start] ENGO ZigBee Bridge 1.0.6", file=sys.stderr)
         usb_check()
         run(cfg, frames_from_whsniff(cfg))
 
