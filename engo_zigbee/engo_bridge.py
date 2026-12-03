@@ -120,6 +120,22 @@ def aes_ctr_decrypt(key, nonce13, ct):
     return bytes(out)
 
 
+def ccm_mic_ok(key, nonce13, adata, plain, mic_enc):
+    """v1.0.8: sprawdzenie 4-bajtowego MIC (CCM*, M=4, L=2) - odrzuca ramki odszyfrowane
+    zlym kluczem / uszkodzone (dawniej pojawialy sie jako 'urzadzenia' o losowych adresach)."""
+    def xor(a, b):
+        return bytes(x ^ y for x, y in zip(a, b))
+    b0 = bytes([0x49]) + nonce13 + len(plain).to_bytes(2, "big")
+    x = _aes_ecb_encrypt(key, b0)
+    blob = len(adata).to_bytes(2, "big") + adata
+    blob += b"\x00" * (-len(blob) % 16)
+    blob += plain + b"\x00" * (-len(plain) % 16)
+    for off in range(0, len(blob), 16):
+        x = _aes_ecb_encrypt(key, xor(x, blob[off:off + 16]))
+    s0 = _aes_ecb_encrypt(key, bytes([0x01]) + nonce13 + b"\x00\x00")
+    return xor(x[:4], s0[:4]) == mic_enc
+
+
 # ---------------------------------------------------------------------------
 # Parsery warstw: 802.15.4 -> NWK -> APS -> ZCL/Tuya
 # ---------------------------------------------------------------------------
@@ -146,9 +162,29 @@ def parse_802154_hdr(m):
     return ft, i
 
 
-def decrypt_nwk(m, key):
+def mac_src_short(m):
+    """v1.0.8: krotki adres MAC nadawcy (ostatni skok radiowy) albo None."""
+    if len(m) < 3:
+        return None
+    fcf = m[0] | (m[1] << 8)
+    dam, sam, panc = (fcf >> 10) & 3, (fcf >> 14) & 3, (fcf >> 6) & 1
+    if sam != 2:
+        return None
+    i = 3
+    if dam:
+        i += 2 + (2 if dam == 2 else 8)
+    if not panc:
+        i += 2
+    return (m[i] | (m[i + 1] << 8)) if len(m) >= i + 2 else None
+
+
+def decrypt_nwk(m, key, info=None):
     """Dla ramki 802.15.4 Data z zaszyfrowana warstwa NWK zwraca
-    (dst_short, src_short, src_ieee_hex, plaintext_APS) lub None."""
+    (dst_short, src_short, src_ieee_hex, plaintext_APS) lub None.
+    src_ieee_hex = urzadzenie, ktore zaszyfrowalo ramke (OSTATNI skok - przy przekazywaniu
+    przez router to adres routera!). v1.0.8: w `info` (dict) dodatkowo: 'nwk_ieee' (adres IEEE
+    nadawcy z naglowka NWK, gdy jest), 'mac_src' (krotki adres ostatniego skoku), 'nwk_cmd'
+    (True = ramka polecenia NWK, nie dane APS)."""
     try:
         ft, i = parse_802154_hdr(m)
         if ft != 1:
@@ -165,7 +201,12 @@ def decrypt_nwk(m, key):
         if (nfc >> 11) & 1:      # dst IEEE
             j += 8
         if (nfc >> 12) & 1:      # src IEEE
+            if info is not None:
+                info["nwk_ieee"] = p[j:j + 8][::-1].hex()
             j += 8
+        if info is not None:
+            info["mac_src"] = mac_src_short(m)
+            info["nwk_cmd"] = (nfc & 0x3) == 1
         if (nfc >> 10) & 1:      # source route
             rc = p[j]
             j += 1 + 2 * rc + 1
@@ -187,21 +228,164 @@ def decrypt_nwk(m, key):
         scn = (sc & ~0x07) | 0x05   # poziom bezpieczenstwa 5 (ENC-MIC-32)
         nonce = src_ieee + aux[1:5] + bytes([scn])
         pt = aes_ctr_decrypt(key, nonce, ct)
+        if len(ct) < 5:
+            return None
+        # v1.0.8: weryfikacja MIC; dane uwierzytelniane = naglowek NWK + naglowek
+        # bezpieczenstwa z poziomem 5 (w eterze pole poziomu jest wyzerowane)
+        adata = bytes(p[:j]) + bytes([scn]) + bytes(aux[1:q])
+        if not ccm_mic_ok(key, nonce, adata, pt[:-4], bytes(ct[-4:])):
+            if info is not None:
+                info["mic_bad"] = True
+            return None
         return dstn, srcn, src_ieee[::-1].hex(), pt
     except Exception:
         return None
 
 
 def parse_aps(pt):
-    """Z odszyfrowanego APS zwraca (cluster, src_ep, zcl_payload) lub None (tylko ramki danych)."""
+    """Z odszyfrowanego APS zwraca (cluster, src_ep, zcl_payload, profile) lub None (tylko ramki danych).
+    v1.0.8: naglowek wg trybu doreczenia (unicast/broadcast/grupa), naglowek rozszerzony,
+    bez 4 bajtow MIC na koncu; ramki z szyfrowaniem APS (klucz laczy) pomijane."""
     if len(pt) < 8:
         return None
     afc = pt[0]
     if (afc & 0x3) != 0:   # tylko APS data
         return None
-    cluster = pt[2] | (pt[3] << 8)
-    src_ep = pt[6]
-    return cluster, src_ep, pt[8:]
+    if afc & 0x20:         # bezpieczenstwo APS - ladunek szyfrowany kluczem laczy, nie odczytamy
+        return None
+    dm = (afc >> 2) & 0x3
+    i = 1
+    if dm in (0, 2):       # unicast / broadcast -> endpoint docelowy
+        i += 1
+    elif dm == 3:          # grupa -> adres grupy
+        i += 2
+    if len(pt) < i + 6:
+        return None
+    cluster = pt[i] | (pt[i + 1] << 8)
+    profile = pt[i + 2] | (pt[i + 3] << 8)
+    src_ep = pt[i + 4]
+    i += 6                 # klaster, profil, ep zrodlowy, licznik APS
+    if afc & 0x80 and i < len(pt):   # naglowek rozszerzony (fragmentacja)
+        efc = pt[i]
+        i += 1
+        if efc & 0x3:
+            i += 1
+    zcl = pt[i:-4] if len(pt) - i > 4 else b""   # bez MIC (4 B)
+    return cluster, src_ep, zcl, profile
+
+
+# ---------------------------------------------------------------------------
+# v1.0.8: standardowe klastry ZCL (termostat 0x0201, temperatura 0x0402 ...)
+# ---------------------------------------------------------------------------
+# rozmiar wartosci wg typu danych ZCL (w bajtach); typy ze znakiem osobno
+ZCL_SIZE = {0x08: 1, 0x09: 2, 0x0a: 3, 0x0b: 4, 0x10: 1, 0x18: 1, 0x19: 2, 0x1a: 3, 0x1b: 4,
+            0x20: 1, 0x21: 2, 0x22: 3, 0x23: 4, 0x28: 1, 0x29: 2, 0x2a: 3, 0x2b: 4,
+            0x30: 1, 0x31: 2, 0xe2: 4, 0xf0: 8}
+ZCL_SIGNED = (0x28, 0x29, 0x2a, 0x2b)
+SYS_MODE = {0: "wylaczony", 1: "auto", 3: "chlodzenie", 4: "grzanie", 5: "grzanie awaryjne",
+            7: "wentylator", 8: "osuszanie", 9: "uspienie"}
+CLUSTER_NAMES = {0x0000: "Basic", 0x0001: "Zasilanie", 0x0003: "Identify", 0x0006: "On/Off",
+                 0x000a: "Czas", 0x0019: "OTA", 0x0020: "Poll Control", 0x0201: "Termostat",
+                 0x0204: "Interfejs termostatu", 0x0402: "Temperatura", 0x0405: "Wilgotnosc",
+                 0x0b05: "Diagnostyka", 0xef00: "Tuya", 0x0021: "Green Power"}
+# (klaster, atrybut) -> (klucz, etykieta, przelicznik, jednostka)
+ZCL_MAP = {
+    (0x0201, 0x0000): ("temperature", "Temp. biezaca", "c100", "°C"),
+    (0x0201, 0x0008): ("heating_demand", "Zapotrzebowanie grzania", "int", "%"),
+    (0x0201, 0x0010): ("calibration", "Kalibracja", "c10", "°C"),
+    (0x0201, 0x0012): ("setpoint", "Temp. zadana", "c100", "°C"),
+    (0x0201, 0x0014): ("setpoint_unocc", "Temp. zadana (nieobecnosc)", "c100", "°C"),
+    (0x0201, 0x0015): ("min_temp", "Temp. min.", "c100", "°C"),
+    (0x0201, 0x0016): ("max_temp", "Temp. maks.", "c100", "°C"),
+    (0x0201, 0x001c): ("system_mode", "Tryb", "sysmode", ""),
+    (0x0201, 0x0029): ("running_state", "Stan grzania", "heat", ""),
+    (0x0204, 0x0001): ("child_lock", "Blokada klawiszy", "int", ""),
+    (0x0402, 0x0000): ("temperature", "Temp. biezaca", "c100", "°C"),
+    (0x0405, 0x0000): ("humidity", "Wilgotnosc", "c100", "%"),
+    (0x0001, 0x0021): ("battery", "Bateria", "half", "%"),
+    (0x0006, 0x0000): ("state", "Wlacznik", "bool", ""),
+    (0x0000, 0x0004): ("_manufacturer", "Producent", "str", ""),
+    (0x0000, 0x0005): ("_model", "Model", "str", ""),
+}
+
+
+def _zcl_value(typ, b, o):
+    """Zwraca (wartosc, nowy_offset) albo (None, None), gdy typ nieobslugiwany."""
+    if typ in (0x41, 0x42):                 # lancuch (oktety / znaki) z dlugoscia 1 B
+        if o >= len(b):
+            return None, None
+        ln = b[o]
+        raw = b[o + 1:o + 1 + ln]
+        return (raw.decode("utf-8", "replace") if typ == 0x42 else raw.hex()), o + 1 + ln
+    n = ZCL_SIZE.get(typ)
+    if not n or o + n > len(b):
+        return None, None
+    return int.from_bytes(b[o:o + n], "little", signed=typ in ZCL_SIGNED), o + n
+
+
+def parse_zcl_attrs(zcl):
+    """Raport atrybutow (0x0A) albo odpowiedz na odczyt (0x01) -> lista (atrybut, wartosc)."""
+    if len(zcl) < 3:
+        return []
+    fc = zcl[0]
+    if fc & 0x3:                 # tylko polecenia globalne
+        return []
+    k = 1 + (2 if fc & 0x4 else 0)
+    if k + 1 >= len(zcl):
+        return []
+    cmd = zcl[k + 1]
+    b, o = zcl[k + 2:], 0
+    out = []
+    while o + 3 <= len(b):
+        attr = b[o] | (b[o + 1] << 8)
+        o += 2
+        if cmd == 0x01:          # read attributes response: status
+            st = b[o]
+            o += 1
+            if st != 0:
+                continue
+        elif cmd != 0x0a:
+            return []
+        if o >= len(b):
+            break
+        typ = b[o]
+        o += 1
+        val, o2 = _zcl_value(typ, b, o)
+        if o2 is None:
+            break
+        out.append((attr, val))
+        o = o2
+    return out
+
+
+def zcl_items(cluster, attrs):
+    """(klaster, [(atrybut, wartosc)]) -> lista (klucz, etykieta, wartosc, jednostka)."""
+    res = []
+    for attr, val in attrs:
+        meta = ZCL_MAP.get((cluster, attr))
+        if not meta:
+            res.append((f"zcl_{cluster:04x}_{attr:04x}", f"{CLUSTER_NAMES.get(cluster, hex(cluster))} "
+                        f"0x{attr:04x}", val, ""))
+            continue
+        key, label, conv, unit = meta
+        v = val
+        if isinstance(val, int):
+            if conv == "c100":
+                if val in (-32768, 0x8000):      # wartosc nieprawidlowa wg ZCL
+                    continue
+                v = round(val / 100.0, 2)
+            elif conv == "c10":
+                v = round(val / 10.0, 1)
+            elif conv == "half":
+                v = round(val / 2.0, 1)
+            elif conv == "bool":
+                v = bool(val)
+            elif conv == "sysmode":
+                v = SYS_MODE.get(val, val)
+            elif conv == "heat":
+                v = "grzeje" if val & 0x1 else "nie grzeje"
+        res.append((key, label, v, unit))
+    return res
 
 
 def parse_tuya_dps(zcl):
@@ -312,9 +496,62 @@ class Registry:
         self.samples = []
         self.frames_decrypted = 0
         self.started = time.time()
+        # v1.0.8: nazwy nadane na pulpicie (✎) - plik w /data dodatku, przetrwa restart
+        self.names_file = os.environ.get("ENGO_NAMES_FILE") or (
+            "/data/names.json" if os.path.isdir("/data") else os.path.join(HERE, "names.json"))
+        self.names = {}
+        self.short2ieee = {}            # v1.0.8: krotki adres NWK -> IEEE (hex)
+        try:
+            with open(self.names_file, "r", encoding="utf-8") as f:
+                self.names = json.load(f) or {}
+        except Exception:
+            pass
+
+    def learn(self, short, ieee):
+        """v1.0.8: zapamietuje krotki adres -> IEEE; urzadzenie tymczasowe (IEEE nieznany)
+        laczy z prawdziwym, gdy IEEE sie wyjasni."""
+        if short is None or not ieee:
+            return
+        with self.lock:
+            self.short2ieee[short] = ieee
+            tmp = "0000000000ff" + f"{short:04x}"
+            t = self.devices.pop(tmp, None)
+            if t:
+                d = self.devices.get(ieee)
+                if d is None:
+                    t["ieee"] = fmt_ieee(ieee)
+                    t["name"] = self.name_for(ieee) or f"Nieznane {fmt_ieee(ieee)[-8:]}"
+                    self.devices[ieee] = t
+                else:
+                    for k in ("sensors", "raw_dps", "clusters"):
+                        merged = dict(t.get(k, {}))
+                        merged.update(d.get(k, {}))
+                        d[k] = merged
+                    d["msgs"] = d.get("msgs", 0) + t.get("msgs", 0)
 
     def name_for(self, ieee):
-        return self.cfg["devices"].get(fmt_ieee(ieee))
+        f = fmt_ieee(ieee)
+        return self.names.get(f) or self.cfg["devices"].get(f)
+
+    def rename(self, ieee_fmt, name):
+        """v1.0.8: zmiana nazwy z pulpitu; pusta nazwa = powrot do nazwy z konfiguracji/domyslnej."""
+        name = (name or "").strip()[:60]
+        with self.lock:
+            if name:
+                self.names[ieee_fmt] = name
+            else:
+                self.names.pop(ieee_fmt, None)
+            try:
+                with open(self.names_file, "w", encoding="utf-8") as f:
+                    json.dump(self.names, f, ensure_ascii=False, indent=1)
+            except Exception as e:
+                print(f"[nazwy] nie moge zapisac {self.names_file}: {e}", file=sys.stderr)
+            for d in self.devices.values():
+                if d["ieee"] == ieee_fmt:
+                    d["name"] = (self.names.get(ieee_fmt) or self.cfg["devices"].get(ieee_fmt)
+                                 or f"Nieznane {ieee_fmt[-8:]}")
+                    return json.loads(json.dumps(d))
+        return None
 
     def _classify(self, d):
         """Zwraca typ urzadzenia na podstawie adresu i DP: thermostat/coordinator/button/router."""
@@ -329,7 +566,7 @@ class Registry:
             return "button"
         return "router"
 
-    def update(self, ieee, srcn, dps, lqi=None, rssi=None):
+    def update(self, ieee, srcn, dps, lqi=None, rssi=None, cluster=None, zcl=None, items=None):
         with self.lock:
             d = self.devices.get(ieee)
             if d is None:
@@ -352,6 +589,31 @@ class Registry:
                 d["lqi"] = lqi
             if rssi is not None:
                 d["rssi"] = rssi
+            # v1.0.8: kazdy klaster, ktory urzadzenie wyslalo (licznik + ostatnie surowe dane)
+            if cluster is not None:
+                cl = d.setdefault("clusters", {})
+                ck = f"0x{cluster:04x}"
+                e = cl.setdefault(ck, {"name": CLUSTER_NAMES.get(cluster, ""), "n": 0})
+                e["n"] += 1
+                e["last"] = (zcl or b"")[:40].hex(" ")
+                e["ts"] = time.time()
+            for key, label, v, unit in (items or []):
+                if key == "_manufacturer":
+                    d["manufacturer"] = v
+                    continue
+                if key == "_model":
+                    d["model"] = v
+                    continue
+                if key.startswith("zcl_"):
+                    # atrybut spoza ZCL_MAP - tylko w surowych danych (nie jako encja w HA)
+                    d.setdefault("zcl_raw", {})[label] = v
+                    continue
+                # czujnik temperatury 0x0402 obok termostatu 0x0201 -> osobny odczyt
+                if key == "temperature" and cluster == 0x0402 and \
+                        d["sensors"].get("temperature", {}).get("src") == "0x0201":
+                    key, label = "temp_sensor", "Temp. czujnika"
+                d["sensors"][key] = {"label": label, "value": v, "unit": unit,
+                                     "dp": None, "src": f"0x{cluster:04x}" if cluster is not None else ""}
             for dp, typ, val in dps:
                 d["raw_dps"][dp] = val
                 meta = DP_MAP.get(dp)
@@ -435,6 +697,11 @@ class MqttBridge:
     def _slug(self, s):
         return "".join(c if c.isalnum() else "_" for c in s).strip("_").lower()
 
+    def forget(self, dev):
+        """v1.0.8: po zmianie nazwy wyslij discovery jeszcze raz."""
+        pre = f"engo_{self._slug(dev['ieee'])}_"
+        self._announced = {u for u in self._announced if not u.startswith(pre)}
+
     def publish_device(self, dev):
         if not self.enabled or not self.client:
             return
@@ -448,15 +715,16 @@ class MqttBridge:
             if uid not in self._announced:
                 comp = "binary_sensor" if isinstance(s["value"], bool) else "sensor"
                 conf = {
-                    "name": f"{dev['name']} {s['label']}",
+                    # v1.0.8: sama etykieta - HA sam dokleja nazwe urzadzenia
+                    "name": s["label"],
                     "unique_id": uid,
                     "state_topic": state_topic,
                     "value_template": "{{ value_json.%s }}" % key,
                     "device": {
                         "identifiers": [f"engo_{node}"],
                         "name": dev["name"],
-                        "manufacturer": "ENGO/Tuya",
-                        "model": "ZigBee TS0601",
+                        "manufacturer": dev.get("manufacturer") or "ENGO/Tuya",
+                        "model": dev.get("model") or "ZigBee TS0601",
                     },
                 }
                 if comp == "binary_sensor":
@@ -544,6 +812,15 @@ function bars(lqi){ // 0..255 -> 4 slupki
 }
 function stCls(a){return a==null?'dead':a<120?'ok':a<600?'old':'dead';}
 function val(s){return s? (s.value+(s.unit||'')) : '—';}
+function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+let EDIT=null; // v1.0.8: ieee edytowanego urzadzenia (wstrzymuje odswiezanie kafelkow)
+function editName(ieee){EDIT=ieee;render();const i=document.getElementById('nm_in');if(i){i.focus();i.select();}}
+async function saveName(ieee){
+ const v=(document.getElementById('nm_in')||{}).value||'';
+ try{await fetch('api/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ieee:ieee,name:v})});}catch(e){console.error(e);}
+ EDIT=null;tick();
+}
+function nameKey(ev,ieee){if(ev.key==='Enter')saveName(ieee);if(ev.key==='Escape'){EDIT=null;render();}}
 function render(){
  const q=(document.getElementById('q').value||'').toLowerCase();
  const g=document.getElementById('grid'); g.innerHTML='';
@@ -554,20 +831,28 @@ function render(){
   let rows='';
   for(const k in s){
    if(['temperature','setpoint','setpoint_alt'].includes(k))continue;
-   rows+=`<div class="row"><span class="k">${s[k].label}</span><span class="v">${s[k].value}${s[k].unit||''}</span></div>`;
+   rows+=`<div class="row"><span class="k">${esc(s[k].label)}</span><span class="v">${esc(s[k].value)}${esc(s[k].unit||'')}</span></div>`;
   }
+  const cl=d.clusters||{}; let clh='';
+  for(const c in cl){clh+=`${c} ${esc(cl[c].name||'')} ×${cl[c].n}: ${esc(cl[c].last||'')}\n`;}
+  const nmHtml = EDIT===d.ieee
+    ? `<input id="nm_in" class="search" style="min-width:0;width:100%;margin:0" value="${esc(d.name)}" onkeydown="nameKey(event,'${d.ieee}')">
+       <div style="margin-top:5px;display:flex;gap:6px"><button class="btn" onclick="saveName('${d.ieee}')">Zapisz</button>
+       <button class="btn" style="background:#475569" onclick="EDIT=null;render()">Anuluj</button></div>`
+    : `<div class="nm">${esc(d.name)} <span title="Zmień nazwę" style="cursor:pointer;color:var(--mut);font-size:13px" onclick="editName('${d.ieee}')">✎</span></div>`;
+  const model = (d.model||d.manufacturer)? ` · ${esc([d.manufacturer,d.model].filter(Boolean).join(' '))}`:'';
   const big = (temp||set)? `<div class="big">
      <div class="b"><div class="v">${temp?temp.value+'°':'—'}</div><div class="l">temp. bieżąca</div></div>
      <div class="b"><div class="v">${set?set.value+'°':'—'}</div><div class="l">nastawa</div></div></div>`:'';
   g.innerHTML+=`<div class="card">
     <div class="chead">
       <div class="ic">${ICON[d.type]||'❓'}</div>
-      <div><div class="nm">${d.name}</div><div class="mt">${d.ieee} · ${d.short}</div></div>
+      <div style="flex:1;min-width:0">${nmHtml}<div class="mt">${d.ieee} · ${d.short}${model}</div></div>
       <div class="sig"><div class="bars">${bars(d.lqi)}</div><div class="sigtxt">${d.lqi!=null?('LQI '+d.lqi):''}${d.rssi!=null?(' · '+d.rssi+'dBm'):''}</div></div>
     </div>
     ${big}
     <div class="exp">${rows||'<div class="row"><span class="k">brak dodatkowych parametrów w tym oknie</span></div>'}</div>
-    <details><summary>surowe DP</summary><pre>${JSON.stringify(d.raw_dps,null,1)}</pre></details>
+    <details><summary>surowe dane (DP Tuya, klastry ZigBee)</summary><pre>DP: ${esc(JSON.stringify(d.raw_dps))}\nZCL: ${esc(JSON.stringify(d.zcl_raw||{}))}\n${clh||'brak ramek z danymi aplikacji'}</pre></details>
     <div class="foot">
       <span><span class="st ${stCls(d.last_seen_ago)}"></span>${TYPEPL[d.type]||d.type}</span>
       <span>${d.msgs||0} wiad. · ${d.last_seen_ago}s temu</span>
@@ -588,17 +873,39 @@ async function tick(){
    w.style.display='block';
    w.textContent='⚠ Od '+h.last_decrypt_ago+' s nic się nie odszyfrowało — bramka mogła zmienić klucz sieci. Złap jedno parowanie i podmień network_key w config.json.';
   } else w.style.display='none';
-  render();
+  if(EDIT===null) render();   // v1.0.8: nie przerywaj wpisywania nazwy
  }catch(e){console.error(e);}
 }
 tick(); setInterval(tick,3000);
 </script></body></html>"""
 
 
-def make_handler(registry):
+def make_handler(registry, on_rename=None):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
+
+        def do_POST(self):
+            # v1.0.8: zmiana nazwy z pulpitu: {"ieee": "aa:bb:..", "name": "Salon"}
+            if "api/rename" not in self.path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(min(n, 4096)).decode("utf-8") or "{}")
+                dev = registry.rename(str(req.get("ieee", "")), str(req.get("name", "")))
+                if dev and on_rename:
+                    on_rename(dev)
+                body = json.dumps({"ok": bool(dev)}).encode("utf-8")
+                self.send_response(200 if dev else 404)
+            except Exception as e:
+                body = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             if "api/devices" in self.path:   # dziala tez za Ingress HA (prefix sciezki)
@@ -829,7 +1136,17 @@ def run(cfg, source):
     mqtt = MqttBridge(cfg)
 
     # serwer WWW w tle
-    srv = ThreadingHTTPServer((cfg["web_host"], int(cfg["web_port"])), make_handler(reg))
+    def on_rename(dev):
+        # nowa nazwa -> ponowne discovery MQTT (HA zaktualizuje nazwe urzadzenia i encji)
+        print(f"[nazwy] {dev['ieee']} -> {dev['name']}", file=sys.stderr)
+        if dev.get("sensors"):
+            try:
+                mqtt.forget(dev)
+                mqtt.publish_device(dev)
+            except Exception as e:
+                print("[mqtt] blad:", e, file=sys.stderr)
+
+    srv = ThreadingHTTPServer((cfg["web_host"], int(cfg["web_port"])), make_handler(reg, on_rename))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"[web] pulpit: http://{cfg['web_host']}:{cfg['web_port']}/", file=sys.stderr)
     threading.Thread(target=status_loop, args=(reg,), daemon=True).start()
@@ -849,22 +1166,48 @@ def run(cfg, source):
             continue   # pomijamy ramki z bledna suma kontrolna (szum/zaklocenia)
         reg.frames_crc_ok += 1
         sniff_stats(reg, m)
-        r = decrypt_nwk(m, key)
+        info = {}
+        r = decrypt_nwk(m, key, info)
         if not r:
             continue
-        dstn, srcn, ieee, pt = r
-        ap = parse_aps(pt)
-        if not ap:
-            continue   # bez sensownego APS - pomijamy (odfiltrowuje obce/uszkodzone)
-        cluster, src_ep, zcl = ap
+        dstn, srcn, hop_ieee, pt = r
         reg.frames_decrypted += 1
         reg.last_decrypt_ok = time.time()
+        # v1.0.8: kto NADAL ramke? Szyfrowanie NWK jest skok-po-skoku: adres w naglowku
+        # bezpieczenstwa to ostatni przekazujacy router. Nadawca = krotki adres NWK (srcn);
+        # jego IEEE z naglowka NWK, z ramki bez przekazywania (MAC src == NWK src) albo z pamieci.
+        mac_src = info.get("mac_src")
+        direct = (mac_src is None or mac_src == srcn)
+        ieee = info.get("nwk_ieee") or (hop_ieee if direct else reg.short2ieee.get(srcn))
+        if ieee:
+            reg.learn(srcn, ieee)
+        else:
+            ieee = "0000000000ff" + f"{srcn:04x}"   # tymczasowo: IEEE jeszcze nieznany
+        if not direct:
+            # router, ktory przekazal ramke - obecnosc i sila JEGO sygnalu
+            reg.update(hop_ieee, mac_src, [], lqi=lqi, rssi=rssi)
+            reg.learn(mac_src, hop_ieee)
+            lqi = rssi = None                     # sygnal nadawcy nieznany (nie slyszymy go)
+        if info.get("nwk_cmd"):
+            reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)   # polecenie NWK (np. stan laczy)
+            continue
+        ap = parse_aps(pt)
+        if not ap:
+            reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)
+            continue
+        cluster, src_ep, zcl, profile = ap
         # Auto-wykrywanie: rejestrujemy KAZDE urzadzenie widziane w sieci bramki,
-        # a dla klastra Tuya (0xEF00) dokladamy odczyty czujnikow (DP).
-        dps = parse_tuya_dps(zcl) if cluster == 0xEF00 else []
-        dps = dps or []
-        reg.update(ieee, srcn, dps, lqi=lqi, rssi=rssi)
-        if dps:   # publikuj do HA tylko gdy sa realne odczyty
+        # klaster Tuya (0xEF00) -> DP, standardowe klastry ZCL -> atrybuty.
+        dps, items = [], []
+        if profile == 0x0000:                     # ZDO (zarzadzanie siecia) - tylko obecnosc
+            reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)
+            continue
+        if cluster == 0xEF00:
+            dps = parse_tuya_dps(zcl) or []
+        else:
+            items = zcl_items(cluster, parse_zcl_attrs(zcl))
+        reg.update(ieee, srcn, dps, lqi=lqi, rssi=rssi, cluster=cluster, zcl=zcl, items=items)
+        if dps or [x for x in items if not x[0].startswith(("_", "zcl_"))]:   # tylko realne odczyty
             with reg.lock:
                 dev = json.loads(json.dumps(reg.devices[ieee]))
             try:
@@ -899,7 +1242,7 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
-        print("[start] ENGO ZigBee Bridge 1.0.7", file=sys.stderr)
+        print("[start] ENGO ZigBee Bridge 1.0.8", file=sys.stderr)
         usb_check()
         run(cfg, frames_from_whsniff(cfg))
 

@@ -25,6 +25,15 @@ Odszyfrowuje ruch kluczem sieci i:
 - **network_key** — klucz sieci (32 znaki hex). **Nie jest wpisany w repozytorium** – wpisz go tutaj
   (bez klucza dodatek się nie uruchomi). Jeśli odczyty znikną → patrz niżej.
 
+## Nazwy urządzeń (od 1.0.8)
+Na kafelku kliknij **✎** obok nazwy, wpisz nazwę i **Zapisz** (Enter). Nazwa zapisuje się w dodatku
+(przetrwa restart) i trafia do HA. Pusta nazwa = powrót do nazwy z `device_names` / domyślnej.
+
+## Co słyszy sniffer
+Sniffer odbiera tylko to, co **nadano w jego zasięgu radiowym**. Ramki z dalszych urządzeń są
+odczytane, jeśli przekazuje je router w zasięgu sniffera (od 1.0.8 przypisywane właściwemu nadawcy).
+Ramki sprawdzane są sumą MIC – dane odszyfrowane złym kluczem są odrzucane.
+
 ## Diagnostyka w dzienniku (od 1.0.5)
 - `[usb] …` przy starcie – czy kontener widzi CC2531 z firmware sniffera (0451:16ae).
 - `[stan] ramki … | CRC OK … | odszyfr. … | urzadzen …` co 60 s:
