@@ -90,7 +90,7 @@ DEFAULT_CONFIG = {
     # 0 = bez dostepnosci (encje zawsze dostepne)
     "availability_timeout": 60
 }
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 
 
 def load_config(path):
@@ -1463,12 +1463,21 @@ def run(cfg, source):
         threading.Thread(target=work, daemon=True).start()
 
     timeout_s = int(cfg.get("availability_timeout") or 0) * 60
+    pub_seen, pub_at = {}, {}     # ieee -> last_seen przy ostatniej wysylce / czas wysylki
 
     def mqtt_status():
         """v1.0.11: dostepnosc urzadzen + engo/bridge/info|devices (co 30 s, wysylka tylko zmian)."""
         snap = reg.snapshot()
+        now = time.time()
         for d in snap["devices"]:
             mqtt.publish_availability(d, d["last_seen_ago"] < timeout_s)
+            # jak zigbee2mqtt: kazda ramka od urzadzenia odswieza stan (linkquality),
+            # tu najwyzej co 60 s i tylko gdy urzadzenie ma juz odczyty
+            k = d["ieee"]
+            if d.get("sensors") and d.get("last_seen", 0) > pub_seen.get(k, 0) \
+                    and now - pub_at.get(k, 0) >= 60:
+                mqtt.publish_device(d)
+                pub_seen[k], pub_at[k] = d.get("last_seen", 0), now
         mqtt.publish_bridge(snap, cfg)
 
     def saver():
