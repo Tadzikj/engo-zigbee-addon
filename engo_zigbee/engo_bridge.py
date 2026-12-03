@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Szyfrowanie AES - obsluga dwoch bibliotek (pycryptodome LUB cryptography).
@@ -88,9 +88,14 @@ DEFAULT_CONFIG = {
     "devices": {},
     # v1.0.11: po ilu minutach bez ramki urzadzenie jest "offline" (engo/<nazwa>/availability);
     # 0 = bez dostepnosci (encje zawsze dostepne)
-    "availability_timeout": 60
+    "availability_timeout": 60,
+    # v1.2.0 (beta): ramki z bledna suma CRC przyjmowane, gdy przejda sprawdzenie MIC
+    "crc_recover": True,
+    # v1.2.0 (beta): proba odszyfrowania APS znanym kluczem ZigBeeAlliance09 (przekazanie
+    # klucza sieci przy parowaniu / zmianie klucza)
+    "aps_known_keys": True
 }
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.2.0-beta1"
 
 
 def load_config(path):
@@ -215,6 +220,7 @@ def decrypt_nwk(m, key, info=None):
         if info is not None:
             info["mac_src"] = mac_src_short(m)
             info["nwk_cmd"] = (nfc & 0x3) == 1
+            info["nwk_seq"] = p[7]           # v1.2.0: numer kolejny nadawcy NWK
         if (nfc >> 10) & 1:      # source route
             rc = p[j]
             if info is not None:  # v1.1.0: routery na trasie (lista przekaznikow)
@@ -288,6 +294,113 @@ def parse_aps(pt):
 def aps_secured(pt):
     """v1.1.0: ramka danych APS zaszyfrowana kluczem laczy (APS security) - nie do odczytu."""
     return len(pt) >= 1 and (pt[0] & 0x3) == 0 and bool(pt[0] & 0x20)
+
+
+# ---------------------------------------------------------------------------
+# v1.2.0 (beta): odszyfrowanie warstwy APS znanym kluczem laczy (ZigBee spec. 4.5 / B.1)
+# ---------------------------------------------------------------------------
+ZB_ALLIANCE09 = b"ZigBeeAlliance09"          # domyslny klucz laczy Trust Center (publiczny)
+
+
+def mmo_hash(msg):
+    """Skrot Matyas-Meyer-Oseas na AES-128 (ZigBee B.6): h0 = 0, h = E(h, M) ^ M."""
+    n = len(msg) * 8
+    m = msg + b"\x80"
+    m += b"\x00" * ((14 - len(m)) % 16) + n.to_bytes(2, "big")
+    h = bytes(16)
+    for off in range(0, len(m), 16):
+        blk = m[off:off + 16]
+        h = bytes(a ^ b for a, b in zip(_aes_ecb_encrypt(h, blk), blk))
+    return h
+
+
+def zb_hmac(key, msg):
+    """HMAC z MMO (ZigBee B.1.4)."""
+    ik = bytes(k ^ 0x36 for k in key)
+    ok = bytes(k ^ 0x5c for k in key)
+    return mmo_hash(ok + mmo_hash(ik + msg))
+
+
+def aps_link_keys(link):
+    """Klucze APS wg pola key id: 0 = klucz danych (sam klucz laczy), 2 = key-transport,
+    3 = key-load (skroty klucza laczy)."""
+    return {0: link, 2: zb_hmac(link, b"\x00"), 3: zb_hmac(link, b"\x02")}
+
+
+APS_CMD_PL = {0x05: "przekazanie klucza (Transport Key)", 0x06: "aktualizacja urzadzenia",
+              0x07: "usuniecie urzadzenia", 0x08: "prosba o klucz", 0x09: "zmiana klucza (Switch Key)",
+              0x0e: "tunel", 0x0f: "weryfikacja klucza", 0x10: "potwierdzenie klucza"}
+
+
+def aps_decrypt(aps, src_ieee_air, keys, nwk_key=None):
+    """v1.2.0: ramka APS z bitem bezpieczenstwa. aps = bajty APS bez MIC warstwy NWK.
+    src_ieee_air = IEEE nadawcy w kolejnosci z eteru (8 B, LE) - nonce, gdy brak w naglowku.
+    keys = {key_id: klucz}. Zwraca (typ ramki, key_id, ladunek) albo None (MIC zly / brak klucza)."""
+    try:
+        afc = aps[0]
+        if not afc & 0x20:
+            return None
+        ft, dm = afc & 3, (afc >> 2) & 3
+        i = 1
+        if ft == 0:                       # dane: endpoint/grupa, klaster, profil, ep zrodlowy
+            i += 1 if dm in (0, 2) else 2 if dm == 3 else 0
+            i += 5
+        elif ft == 1 and dm == 3:         # polecenie do grupy
+            i += 2
+        i += 1                            # licznik APS
+        if afc & 0x80:                    # naglowek rozszerzony
+            efc = aps[i]
+            i += 2 if efc & 3 else 1
+        aux = aps[i:]
+        sc = aux[0]
+        q = 5
+        src = src_ieee_air
+        if (sc >> 5) & 1:
+            src = bytes(aux[5:13])
+            q = 13
+        kid = (sc >> 3) & 3
+        if kid == 1:
+            q += 1
+        key = nwk_key if kid == 1 else keys.get(kid)
+        if key is None or src is None or len(aux) < q + 5:
+            return None
+        ct = bytes(aux[q:])
+        scn = (sc & ~0x07) | 0x05
+        nonce = bytes(src) + bytes(aux[1:5]) + bytes([scn])
+        pt = aes_ctr_decrypt(key, nonce, ct)
+        adata = bytes(aps[:i]) + bytes([scn]) + bytes(aux[1:q])
+        if not ccm_mic_ok(key, nonce, adata, pt[:-4], ct[-4:]):
+            return None
+        return ft, kid, pt[:-4]
+    except Exception:
+        return None
+
+
+def nwk_unsecured(m):
+    """v1.2.0: ramka danych NWK BEZ szyfrowania sieci (np. przekazanie klucza urzadzeniu,
+    ktore dopiero dolacza). Zwraca (dst, src, aps_bytes, nwk_src_ieee_air) albo None."""
+    try:
+        ft, i = parse_802154_hdr(m)
+        if ft != 1:
+            return None
+        p = m[i:-2]                       # bez 2 bajtow RSSI/FCS sniffera
+        if len(p) < 10:
+            return None
+        nfc = p[0] | (p[1] << 8)
+        if (nfc & 3) != 0 or (nfc >> 9) & 1:
+            return None
+        j = 8
+        sie = None
+        if (nfc >> 11) & 1:
+            j += 8
+        if (nfc >> 12) & 1:
+            sie = bytes(p[j:j + 8])
+            j += 8
+        if (nfc >> 10) & 1:
+            j += 2 + 2 * p[j]
+        return (p[2] | (p[3] << 8)), (p[4] | (p[5] << 8)), bytes(p[j:]), sie
+    except Exception:
+        return None
 
 
 def parse_zdo(cluster, payload):
@@ -979,6 +1092,14 @@ class Registry:
                 for k, val in d["raw_dps"].items():
                     key, entry = dp_sensor(int(k), val, "ecb62")
                     d["sensors"][key] = entry
+            if dps or [x for x in (items or []) if not x[0].startswith(("_", "zcl_"))]:
+                # v1.2.0: czas ostatniego odczytu (DP / atrybutu), osobno od "ostatnio slyszany"
+                now = time.time()
+                if d.get("last_data"):
+                    gaps = d.setdefault("data_gaps", [])
+                    gaps.append(round(now - d["last_data"]))
+                    del gaps[:-20]
+                d["last_data"] = now
             for dp, typ, val in dps:
                 d["raw_dps"][dp] = val
                 key, entry = dp_sensor(dp, val, d.get("kind"))
@@ -1013,6 +1134,8 @@ class Registry:
                     continue
                 dd = json.loads(json.dumps(d))
                 dd["last_seen_ago"] = round(time.time() - d.get("last_seen", d["first_seen"]), 1)
+                if d.get("last_data"):           # v1.2.0
+                    dd["last_data_ago"] = round(time.time() - d["last_data"])
                 dd["type"] = self._classify(d)
                 dd["topic"] = f"{self.cfg['mqtt'].get('base_topic', 'engo')}/{topic_name(d['name'])}"
                 # v1.1.0: przez ktory router sniffer slyszy urzadzenie (ostatni skok)
@@ -1374,6 +1497,15 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
 </header>
 <div class="warn" id="warn"></div>
 <details class="net" id="netd" data-k="net" ontoggle="tog(this)"><summary>Sieć: adresy urządzeń widziane w ruchu <span class="cnt" id="netc">0</span></summary><div id="net"></div></details>
+<details class="net" id="diagd" data-k="diag" ontoggle="tog(this);if(this.open)diagTick()"><summary>🧪 Test odbioru (beta) <span class="cnt" id="diagc">–</span></summary><div id="diag"></div>
+ <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:12.5px">
+  <input class="search" style="margin:0;min-width:220px" id="m_name" placeholder="nazwa pomiaru, np. przedłużacz 1 m">
+  <select class="search" style="margin:0;min-width:0" id="m_min"><option>5</option><option selected>10</option><option>15</option><option>30</option><option>60</option></select> min
+  <button class="btn" onclick="meas('start')">▶ Start pomiaru</button>
+  <button class="btn" style="background:#475569" onclick="meas('stop')">■ Zakończ i zapisz</button>
+  <button class="btn" style="background:#475569" onclick="meas('cancel')">✕ Anuluj</button>
+  <a class="btn" style="background:#334155;text-decoration:none" href="api/capture.pcap" title="Ostatnie ok. 40 000 ramek z sniffera (także z błędnym CRC) – do Wiresharka (FCS format: TI CC24xx) i do analizy">⬇ Nagranie (pcap)</a>
+ </div><div id="mres"></div></details>
 <div class="grid" id="grid"></div>
 <div class="modal" id="rn" onclick="if(event.target===this)closeRn()"><div class="dlg">
  <h3>Zmień nazwę urządzenia <span id="rn_t" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:500"></span></h3>
@@ -1494,7 +1626,7 @@ function render(){
     <details data-k="r:${d.ieee}" ontoggle="tog(this)"${op('r:'+d.ieee)}><summary>Surowe dane (DP Tuya, klastry ZigBee)</summary><pre>DP: ${esc(JSON.stringify(d.raw_dps))}\nZCL: ${esc(JSON.stringify(d.zcl_raw||{}))}\n${clh||'brak ramek z danymi aplikacji'}</pre></details>
     <div class="foot">
       <span><span class="st ${stCls(d.last_seen_ago)}"></span>${TYPEPL[d.type]||d.type}</span>
-      <span>${d.msgs||0} wiad. · ${d.last_seen_ago}s temu</span>
+      <span>${d.msgs||0} wiad. · ${d.last_seen_ago}s temu${d.last_data_ago!=null?` · <span title="Ostatni odczyt parametrów (DP / atrybut). Odstępy między kolejnymi odczytami [s]: ${esc((d.data_gaps||[]).join(', '))}">odczyt ${fmtAgo(d.last_data_ago)} temu</span>`:''}</span>
     </div></div>`;
  }
 }
@@ -1516,8 +1648,46 @@ async function tick(){
   if(EDIT===null) render();   // v1.0.8: nie przerywaj wpisywania nazwy
  }catch(e){console.error(e);}
 }
+// v1.2.0 (beta): diagnostyka odbioru i pomiary porownawcze
+function fmtAgo(s){return s<120?s+' s':s<7200?Math.round(s/60)+' min':Math.round(s/3600)+' h';}
+function pc(x){return x==null?'–':x+'%';}
+function devNm(r){return r.name?esc(r.name):'<span style="color:var(--warn)">'+r.short+'</span>';}
+function txTable(rows,full){
+ let h='<table class="nt"><tr><th>Nadajnik (ostatni skok)</th><th>Ramek</th><th title="Ramki tego nadajnika, których sniffer nie usłyszał (luki w numerach MAC)">Utracone</th><th>Powtórz.</th><th>RSSI śr.</th>'+(full?'<th>min / maks</th>':'')+'</tr>';
+ for(const r of rows)h+=`<tr><td>${devNm(r)}</td><td>${r.n}</td><td>${r.lost} (${pc(r.loss_pct)})</td><td>${r.dup}</td><td>${r.rssi==null?'–':r.rssi+' dBm'}</td>${full?`<td>${r.rmin??'–'} / ${r.rmax??'–'}</td>`:''}</tr>`;
+ return h+'</table>';}
+function orgTable(rows){
+ let h='<table class="nt"><tr><th>Urządzenie (nadawca)</th><th>Ramek</th><th title="Luki w numerach NWK nadawcy, których sniffer nie usłyszał żadną drogą. ORIENTACYJNIE: bramka i część urządzeń zużywa numery także na ramki niewidoczne w eterze (np. bramka zwykle co 2), więc wartość jest zawyżona – porównuj między pomiarami, nie bezwzględnie">Luki NWK (orient.)</th></tr>';
+ for(const r of rows)h+=`<tr><td>${devNm(r)}</td><td>${r.n}</td><td>${r.lost} (${pc(r.loss_pct)})</td></tr>`;
+ return h+'</table>';}
+function totLine(x){const t=x.tot;return `ramek/min <b>${x.fpm}</b> · odszyfr./min <b>${x.dpm}</b> · ACK bez ramki <b>${pc(x.orphan_pct)}</b> (${t.acks_orphan}/${t.acks}) · CRC zły <b>${t.crc_bad}</b> (${pc(x.crc_pct)}), odzyskane przez MIC <b>${t.crc_rec}</b> · MIC zły ${t.mic_bad} · inne PAN ${t.other_pan} · powtórzenia MAC ${t.mac_retry} · APS szyfr. ${t.aps_sec} (odszyfr. ${t.aps_ok})${t.alt_key?' · <b style="color:var(--warn)">nowy klucz: '+t.alt_key+'</b>':''}`;}
+async function diagTick(){
+ try{const D=await (await fetch('api/diag')).json();
+  document.getElementById('diagc').textContent='ACK bez ramki '+pc(D.orphan_pct)+(D.meas?' · pomiar trwa':'');
+  if(!document.getElementById('diagd').open)return;
+  let h=`<div style="font-size:12px;color:var(--mut);margin-top:6px">Od startu (${D.min} min): ${totLine(D)}</div>`;
+  h+=`<div style="font-size:11.5px;color:var(--mut);margin-top:4px">„ACK bez ramki” = bramka/router potwierdził ramkę, której sniffer nie usłyszał – miara tego, co ginie. Klucze sieci przechwycone przy parowaniu: ${D.keys_found.length?D.keys_found.map(k=>'nr '+k.seq+(k.match?' (zgodny)':' (NOWY)')).join(', '):'brak'}${Object.keys(D.aps_cmds).length?' · APS: '+esc(Object.entries(D.aps_cmds).map(([k,v])=>k+' ×'+v).join(', ')):''}</div>`;
+  if(D.meas){const M=D.meas;h+=`<div style="margin-top:8px;padding:6px 8px;border:1px solid var(--acc);border-radius:8px;font-size:12.5px">⏱ Pomiar „${esc(M.name)}”: ${M.min} / ${M.minutes} min (zostało ${fmtAgo(Math.max(0,M.left))}) – ${totLine(M)}</div>`;}
+  h+='<details data-k="dtx" ontoggle="tog(this)"'+op('dtx')+'><summary>Nadajniki – ile ich ramek ginie</summary>'+txTable(D.tx,true)+'</details>';
+  h+='<details data-k="dorg" ontoggle="tog(this)"'+op('dorg')+'><summary>Urządzenia – ile ich ramek ginie</summary>'+orgTable(D.org)+'</details>';
+  document.getElementById('diag').innerHTML=h;
+  let s='';
+  if(D.saved.length){s='<table class="nt"><tr><th>Pomiar</th><th>Kiedy</th><th>Min</th><th>Ramek/min</th><th>Odszyfr./min</th><th>ACK bez ramki</th><th>CRC zły / odzysk.</th><th></th></tr>';
+   D.saved.forEach((x,i)=>{s+=`<tr><td><details data-k="ms${i}" ontoggle="tog(this)"${op('ms'+i)} style="padding:0"><summary>${esc(x.name)}</summary>${txTable(x.tx,false)}${orgTable(x.org)}</details></td><td>${new Date(x.start*1000).toLocaleString('pl-PL')}</td><td>${x.min}</td><td>${x.fpm}</td><td>${x.dpm}</td><td>${pc(x.orphan_pct)}</td><td>${x.tot.crc_bad} / ${x.tot.crc_rec}</td><td><span style="cursor:pointer" title="Usuń pomiar" onclick="meas('delete',${i})">🗑</span></td></tr>`;});
+   s+='</table>';}
+  document.getElementById('mres').innerHTML=s?'<div style="font-size:12px;color:var(--mut);margin-top:8px">Zapisane pomiary (porównanie):</div>'+s:'';
+ }catch(e){console.error(e);}
+}
+async function meas(a,idx){
+ const b={action:a};
+ if(a==='start'){b.name=document.getElementById('m_name').value||('pomiar '+new Date().toLocaleTimeString('pl-PL'));b.minutes=+document.getElementById('m_min').value;}
+ if(a==='delete'){if(!confirm('Usunąć zapisany pomiar?'))return;b.idx=idx;}
+ try{await fetch('api/measure',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});}catch(e){}
+ diagTick();
+}
 if(OPEN.has('net'))document.getElementById('netd').open=true;
-tick(); setInterval(tick,3000);
+if(OPEN.has('diag'))document.getElementById('diagd').open=true;
+tick(); setInterval(tick,3000); diagTick(); setInterval(diagTick,5000);
 </script></body></html>"""
 
 
@@ -1526,7 +1696,33 @@ def make_handler(registry, on_rename=None):
         def log_message(self, *a):
             pass
 
+        def _json(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
+            # v1.2.0: pomiar porownawczy {"action": "start"|"stop"|"cancel"|"delete", ...}
+            if "api/measure" in self.path:
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    req = json.loads(self.rfile.read(min(n, 4096)).decode("utf-8") or "{}")
+                    a = req.get("action")
+                    if a == "start":
+                        DIAG.meas_start(str(req.get("name", "")), req.get("minutes", 10))
+                        print(f"[diag] start pomiaru „{req.get('name', '')}” "
+                              f"({req.get('minutes', 10)} min)", file=sys.stderr)
+                    elif a in ("stop", "cancel"):
+                        DIAG.meas_stop(registry, save=(a == "stop"))
+                    elif a == "delete":
+                        DIAG.meas_delete(int(req.get("idx", -1)))
+                    self._json(200, {"ok": True})
+                except Exception as e:
+                    self._json(400, {"ok": False, "error": str(e)})
+                return
             # v1.0.8: zmiana nazwy z pulpitu: {"ieee": "aa:bb:..", "name": "Salon"}
             if "api/rename" not in self.path:
                 self.send_response(404)
@@ -1550,6 +1746,19 @@ def make_handler(registry, on_rename=None):
             self.wfile.write(body)
 
         def do_GET(self):
+            if "api/diag" in self.path:      # v1.2.0: diagnostyka odbioru
+                self._json(200, DIAG.snapshot(registry))
+                return
+            if "api/capture.pcap" in self.path:
+                body = capture_pcap()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.tcpdump.pcap")
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="engo_{time.strftime("%Y%m%d_%H%M")}.pcap"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if "api/devices" in self.path:   # dziala tez za Ingress HA (prefix sciezki)
                 body = json.dumps(registry.snapshot()).encode("utf-8")
                 self.send_response(200)
@@ -1729,6 +1938,242 @@ def sniff_stats(reg, m):
         pass
 
 
+# ---------------------------------------------------------------------------
+# v1.2.0 (beta): diagnostyka odbioru - ile ramek ginie, od kogo, pomiary porownawcze
+# ---------------------------------------------------------------------------
+MEAS_FILE = os.path.join(os.path.dirname(os.environ.get("ENGO_NAMES_FILE", "/data/names.json")),
+                         "measurements.json")
+KEYS_FILE = os.path.join(os.path.dirname(os.environ.get("ENGO_NAMES_FILE", "/data/names.json")),
+                         "keys_found.json")
+
+
+def _seq_step(st, seq):
+    """Licznik numerow kolejnych: zwraca (utracone, powtorzenie). Roznica 1 = ciaglosc,
+    0 = ta sama ramka jeszcze raz (retransmisja / przekazanie), 2..32 = przegapione ramki,
+    wiecej = przerwa (nie liczymy jako strat)."""
+    last = st.get("seq")
+    st["seq"] = seq
+    if last is None:
+        return 0, False
+    d = (seq - last) & 0xff
+    if d == 0:
+        return 0, True
+    if d <= 32:
+        return d - 1, False
+    return 0, False
+
+
+class Diag:
+    """Liczniki odbioru. tx = nadajnik radiowy (ostatni skok, adres MAC) - straty z luk
+    w numerach MAC: ile ramek TEGO nadajnika sniffer nie uslyszal. org = nadawca NWK
+    (urzadzenie zrodlowe) - luki w numerach NWK: ile ramek urzadzenia nie dotarlo do sniffera
+    zadna droga. ACK bez ramki: potwierdzenie uslyszane, ramki danych przed nim nie."""
+    TOT = ("frames", "crc_bad", "crc_rec", "mic_bad", "other_pan", "acks", "acks_orphan",
+           "mac_retry", "decrypted", "alt_key", "aps_sec", "aps_ok")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.t = {k: 0 for k in self.TOT}
+        self.tx = {}       # mac short -> {n, lost, dup, rs, rmin, rmax, seq}
+        self.org = {}      # nwk short -> {n, lost, dup, max}
+        self.org_seen = {}  # nwk short -> zbior ostatnio widzianych numerow NWK
+        self.recent = {}   # seq MAC ramki z zadaniem ACK -> czas
+        self.aps_cmds = defaultdict(int)
+        self.keys_found = []           # [{"seq", "ts", "match"}] (bez samego klucza)
+        self.meas = None               # trwajacy pomiar
+        self.saved = []
+        try:
+            with open(MEAS_FILE, encoding="utf-8") as f:
+                self.saved = json.load(f)
+        except Exception:
+            pass
+
+    def mac(self, m, crc_ok, rssi, pan_ok):
+        """Kazda ramka z sniffera (przed odszyfrowaniem)."""
+        if len(m) < 5:
+            return
+        fcf = m[0] | (m[1] << 8)
+        ft, seq = fcf & 7, m[2]
+        now = time.time()
+        with self.lock:
+            self.t["frames"] += 1
+            if not crc_ok:
+                self.t["crc_bad"] += 1
+                return
+            if ft == 2:                                      # ACK (3 B + 2 B sniffera)
+                self.t["acks"] += 1
+                ts = self.recent.pop(seq, None)
+                if ts is None or now - ts > 1.0:
+                    self.t["acks_orphan"] += 1
+                return
+            if ft in (1, 3) and not pan_ok:
+                self.t["other_pan"] += 1
+            if (fcf >> 5) & 1:                               # nadawca czeka na ACK
+                self.recent[seq] = now
+                if len(self.recent) > 64:
+                    for k in [k for k, v in self.recent.items() if now - v > 1.0]:
+                        del self.recent[k]
+            src = mac_src_short(m)
+            if src is None or ft not in (1, 3):
+                return
+            st = self.tx.setdefault(src, {"n": 0, "lost": 0, "dup": 0, "rs": 0, "rn": 0,
+                                          "rmin": None, "rmax": None})
+            st["n"] += 1
+            lost, dup = _seq_step(st, seq)
+            st["lost"] += lost
+            if dup:
+                st["dup"] += 1
+                self.t["mac_retry"] += 1
+            if rssi is not None:
+                st["rs"] += rssi
+                st["rn"] += 1
+                st["rmin"] = rssi if st["rmin"] is None else min(st["rmin"], rssi)
+                st["rmax"] = rssi if st["rmax"] is None else max(st["rmax"], rssi)
+
+    def nwk(self, srcn, seq):
+        """Numer NWK nadawcy. Ta sama ramka moze dojsc kilka razy (bezposrednio i przez
+        routery) i nie po kolei - luka jest strata dopiero, gdy brakujacy numer nie dojdzie
+        zadna droga (okno 32 numerow)."""
+        with self.lock:
+            self.t["decrypted"] += 1
+            st = self.org.setdefault(srcn, {"n": 0, "lost": 0, "dup": 0})
+            seen = self.org_seen.setdefault(srcn, set())
+            mx = st.get("max")
+            if mx is None:
+                st["max"] = seq
+                seen.add(seq)
+                st["n"] += 1
+                return
+            d = (seq - mx) & 0xff
+            if d == 0 or seq in seen:
+                st["dup"] += 1
+                return
+            st["n"] += 1
+            seen.add(seq)
+            if d <= 32:                       # nowszy - numery pomiedzy na razie brakujace
+                st["lost"] += d - 1
+                st["max"] = seq
+            elif d >= 224:                    # starszy, dotad brakujacy - doszedl inna droga
+                if st["lost"] > 0:
+                    st["lost"] -= 1
+            else:                             # przerwa / restart licznika
+                st["max"] = seq
+                seen.clear()
+                seen.add(seq)
+            if len(seen) > 80:
+                m2 = st["max"]
+                seen.intersection_update({s for s in seen if (m2 - s) & 0xff < 64})
+
+    def inc(self, k, n=1):
+        with self.lock:
+            self.t[k] += n
+
+    # --- pomiary porownawcze (np. sniffer na przedluzaczu / inny kanal Wi-Fi) ---
+    def _state(self):
+        return json.loads(json.dumps({"t": self.t, "tx": self.tx, "org": self.org}))
+
+    def meas_start(self, name, minutes):
+        with self.lock:
+            self.meas = {"name": (name or "pomiar").strip()[:60], "start": time.time(),
+                         "minutes": max(1, min(240, int(minutes or 10))), "base": self._state()}
+
+    def meas_stop(self, reg, save=True):
+        with self.lock:
+            m, self.meas = self.meas, None
+            if not m:
+                return None
+            cur = self._state()
+        res = self._delta(m, cur, reg)
+        if save:
+            self.saved.append(res)
+            self.saved = self.saved[-30:]
+            try:
+                with open(MEAS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(self.saved, f, ensure_ascii=False)
+            except Exception as e:
+                print(f"[diag] nie moge zapisac {MEAS_FILE}: {e}", file=sys.stderr)
+            print(f"[diag] pomiar „{res['name']}” zakonczony: {res['min']} min, ramek/min "
+                  f"{res['fpm']}, odszyfr./min {res['dpm']}, ACK bez ramki {res['orphan_pct']}%",
+                  file=sys.stderr)
+        return res
+
+    def meas_delete(self, idx):
+        with self.lock:
+            if 0 <= idx < len(self.saved):
+                del self.saved[idx]
+                try:
+                    with open(MEAS_FILE, "w", encoding="utf-8") as f:
+                        json.dump(self.saved, f, ensure_ascii=False)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _pct(a, b):
+        return round(100.0 * a / b, 1) if b else None
+
+    def _rows(self, cur, base, reg, kind):
+        out = []
+        for k, v in cur.items():
+            b = base.get(k, {})
+            n = v["n"] - b.get("n", 0)
+            lost = v["lost"] - b.get("lost", 0)
+            if n <= 0 and lost <= 0:
+                continue
+            short = int(k)
+            ieee = reg.short2ieee.get(short)
+            dev = reg.devices.get(ieee) if ieee else None
+            r = {"short": f"0x{short:04x}", "name": dev["name"] if dev else (default_name(ieee) if ieee else None),
+                 "n": n, "lost": lost, "loss_pct": self._pct(lost, n + lost),
+                 "dup": v["dup"] - b.get("dup", 0)}
+            if kind == "tx":
+                rn = v["rn"] - b.get("rn", 0)
+                r["rssi"] = round((v["rs"] - b.get("rs", 0)) / rn, 1) if rn else None
+                r["rmin"], r["rmax"] = v["rmin"], v["rmax"]
+            out.append(r)
+        out.sort(key=lambda r: -r["n"])
+        return out
+
+    def _delta(self, m, cur, reg):
+        base = m["base"]
+        mins = max((time.time() - m["start"]) / 60.0, 1e-6)
+        t = {k: cur["t"][k] - base["t"].get(k, 0) for k in self.TOT}
+        return {"name": m["name"], "start": m["start"], "min": round(mins, 1), "tot": t,
+                "fpm": round(t["frames"] / mins, 1), "dpm": round(t["decrypted"] / mins, 1),
+                "orphan_pct": self._pct(t["acks_orphan"], t["acks"]),
+                "crc_pct": self._pct(t["crc_bad"], t["frames"]),
+                "tx": self._rows(cur["tx"], base["tx"], reg, "tx"),
+                "org": self._rows(cur["org"], base["org"], reg, "org")}
+
+    def snapshot(self, reg):
+        with self.lock:
+            cur = self._state()
+            m = self.meas
+            info = {"keys_found": list(self.keys_found), "aps_cmds": dict(self.aps_cmds),
+                    "saved": list(self.saved)}
+        zero = {"t": {}, "tx": {}, "org": {}}
+        res = self._delta({"name": "od startu", "start": reg.started, "base": zero}, cur, reg)
+        res.update(info)
+        if m:
+            res["meas"] = self._delta(m, cur, reg)
+            res["meas"]["left"] = round(m["minutes"] * 60 - (time.time() - m["start"]))
+            res["meas"]["minutes"] = m["minutes"]
+        return res
+
+
+DIAG = Diag()
+CAPTURE = deque(maxlen=40000)      # v1.2.0: ostatnie ramki z sniffera (czas, bajty) -> pcap
+
+
+def capture_pcap():
+    """v1.2.0: nagranie ostatnich ramek jako pcap (typ lacza 195 = 802.15.4 z FCS, jak whsniff;
+    w Wiresharku: Preferencje IEEE 802.15.4 -> FCS format: TI CC24xx)."""
+    out = [struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 195)]
+    for ts, m in list(CAPTURE):
+        sec = int(ts)
+        out.append(struct.pack("<IIII", sec, int((ts - sec) * 1e6), len(m), len(m)) + bytes(m))
+    return b"".join(out)
+
+
 def status_loop(reg, every=60):
     """Co `every` s jedna linia stanu; podpowiedz, gdy ramki sa, a nic sie nie odszyfrowuje."""
     while True:
@@ -1752,6 +2197,14 @@ def status_loop(reg, every=60):
             line += f" | polecenia z aplikacji {net['app_cmds']}"
         if net["aps_sec_frames"]:
             line += f" | APS szyfr. {net['aps_sec_frames']}"
+        # v1.2.0 (beta): ile ramek ginie
+        dt = DIAG.t
+        if dt["acks"]:
+            line += f" | ACK bez ramki {round(100.0 * dt['acks_orphan'] / dt['acks'])}%"
+        if dt["crc_bad"]:
+            line += f" | CRC zly {dt['crc_bad']} (odzysk. {dt['crc_rec']})"
+        if dt["alt_key"]:
+            line += f" | NOWY KLUCZ: {dt['alt_key']} ramek"
         if pans:
             line += " | PAN: " + ", ".join(f"0x{p:04x}={n}" for p, n in pans)
         if ks:
@@ -1857,7 +2310,11 @@ def run(cfg, source):
                 mqtt_status()
             except Exception as e:
                 print("[mqtt] blad:", e, file=sys.stderr)
-            time.sleep(30)
+            # v1.2.0: koniec pomiaru porownawczego po zadanym czasie
+            m = DIAG.meas
+            if m and time.time() - m["start"] >= m["minutes"] * 60:
+                DIAG.meas_stop(reg)
+            time.sleep(10 if DIAG.meas else 30)
             n += 1
             if n % 2 == 0:
                 reg.save_devices()
@@ -1868,8 +2325,64 @@ def run(cfg, source):
     print(f"[web] pulpit: http://{cfg['web_host']}:{cfg['web_port']}/", file=sys.stderr)
     threading.Thread(target=status_loop, args=(reg,), daemon=True).start()
 
+    # v1.2.0 (beta): klucze sieci przechwycone z przekazania klucza (Transport Key)
+    alt_keys = []
+    try:
+        with open(KEYS_FILE, encoding="utf-8") as f:
+            for k in json.load(f):
+                kb = bytes.fromhex(k["key"])
+                DIAG.keys_found.append({"seq": k.get("seq"), "ts": k.get("ts"), "match": k.get("match")})
+                if kb != key and kb[::-1] != key:
+                    alt_keys += [kb, kb[::-1]]
+    except Exception:
+        pass
+    link_keys = aps_link_keys(ZB_ALLIANCE09)
+    alt_note = set()
+
+    def handle_aps_sec(aps, src_air, from_short):
+        """v1.2.0: ramka APS szyfrowana kluczem laczy - proba znanym kluczem ZigBeeAlliance09."""
+        DIAG.inc("aps_sec")
+        if not cfg.get("aps_known_keys", True):
+            return
+        res = aps_decrypt(aps, src_air, link_keys, key)
+        if not res:
+            return
+        DIAG.inc("aps_ok")
+        ft, kid, pl = res
+        if ft != 1 or not pl:
+            return
+        cmd = pl[0]
+        nm = APS_CMD_PL.get(cmd, f"polecenie 0x{cmd:02x}")
+        with DIAG.lock:
+            DIAG.aps_cmds[nm] += 1
+        print(f"[aps] odszyfrowano kluczem ZigBeeAlliance09: {nm} od 0x{from_short:04x}", file=sys.stderr)
+        if cmd == 0x05 and len(pl) >= 19 and pl[1] == 0x01:      # klucz sieci
+            nk, kseq = bytes(pl[2:18]), pl[18]
+            match = nk == key or nk[::-1] == key
+            try:
+                try:
+                    with open(KEYS_FILE, encoding="utf-8") as f:
+                        lst = json.load(f)
+                except Exception:
+                    lst = []
+                if not any(x.get("key") == nk.hex() for x in lst):
+                    lst.append({"key": nk.hex(), "seq": kseq, "ts": time.time(), "match": match})
+                    with open(KEYS_FILE, "w", encoding="utf-8") as f:
+                        json.dump(lst, f)
+                    with DIAG.lock:
+                        DIAG.keys_found.append({"seq": kseq, "ts": time.time(), "match": match})
+                    if not match:
+                        alt_keys.extend([nk, nk[::-1]])
+                    print(f"[klucz] przechwycono klucz sieci nr {kseq}: " +
+                          ("zgodny z wpisanym w Konfiguracji" if match else
+                           "NOWY - zapisany w /data/keys_found.json; ramki nim zaszyfrowane beda "
+                           "odczytywane. Przepisz go do Konfiguracji (network_key)."), file=sys.stderr)
+            except Exception as e:
+                print(f"[klucz] nie moge zapisac {KEYS_FILE}: {e}", file=sys.stderr)
+
     for m in source:
         reg.frames_total += 1
+        CAPTURE.append((time.time(), m))          # v1.2.0: nagranie ostatnich ramek (pcap)
         # Sila sygnalu + CRC z 2 koncowych bajtow ramki (TI CC24xx FCS):
         #   przedostatni bajt = RSSI, ostatni = bit7 CRC_OK + bits0-6 LQI/korelacja.
         lqi = rssi = None
@@ -1879,26 +2392,61 @@ def run(cfg, source):
             rssi = (m[-2] - 256 if m[-2] > 127 else m[-2]) - 73
             lqi = m[-1] & 0x7f
             crc_ok = bool((m[-1] >> 7) & 1)
+        pan_ok = pan_filter is None or (len(m) >= 5 and (m[3] | (m[4] << 8)) == pan_filter)
+        DIAG.mac(m, crc_ok, rssi, pan_ok)
+        recovered = False
         if not crc_ok:
-            continue   # pomijamy ramki z bledna suma kontrolna (szum/zaklocenia)
-        reg.frames_crc_ok += 1
-        sniff_stats(reg, m)
+            # v1.2.0: ramka z bledna suma CRC - przyjeta tylko, gdy przejdzie sprawdzenie MIC
+            if not cfg.get("crc_recover", True):
+                continue
+            recovered = True
+            lqi = rssi = None
+        else:
+            reg.frames_crc_ok += 1
+            sniff_stats(reg, m)
         info = {}
         r = decrypt_nwk(m, key, info)
+        if not r and alt_keys:
+            for k2 in alt_keys:
+                info2 = {}
+                r = decrypt_nwk(m, k2, info2)
+                if r:
+                    info = info2
+                    DIAG.inc("alt_key")
+                    if k2 not in alt_note:
+                        alt_note.add(k2)
+                        print("[klucz] ramki odszyfrowane PRZECHWYCONYM kluczem - bramka zmienila "
+                              "klucz sieci; przepisz nowy klucz do Konfiguracji.", file=sys.stderr)
+                    break
         if not r:
+            if info.get("mic_bad") and not recovered:
+                DIAG.inc("mic_bad")
+            if crc_ok:
+                u = nwk_unsecured(m)          # v1.2.0: APS bez szyfrowania sieci (parowanie)
+                if u and u[2] and (u[2][0] & 0x20) and (u[2][0] & 3) in (0, 1):
+                    handle_aps_sec(u[2], u[3], u[1])
             continue
         dstn, srcn, hop_ieee, pt = r
         reg.frames_decrypted += 1
         reg.last_decrypt_ok = time.time()
+        DIAG.nwk(srcn, info.get("nwk_seq", 0))
         # v1.0.8: kto NADAL ramke? Szyfrowanie NWK jest skok-po-skoku: adres w naglowku
         # bezpieczenstwa to ostatni przekazujacy router. Nadawca = krotki adres NWK (srcn);
         # jego IEEE z naglowka NWK, z ramki bez przekazywania (MAC src == NWK src) albo z pamieci.
         mac_src = info.get("mac_src")
-        direct = (mac_src is None or mac_src == srcn)
+        if recovered:
+            # v1.2.0: naglowek MAC nie jest chroniony MIC - przy blednym CRC moze byc
+            # uszkodzony; ostatni skok ustalany z adresu IEEE z naglowka bezpieczenstwa (MIC OK)
+            DIAG.inc("crc_rec")
+            known = info.get("nwk_ieee") or reg.short2ieee.get(srcn)
+            direct = known is not None and known == hop_ieee
+            mac_src = srcn if direct else reg.ieee2short.get(hop_ieee)
+        else:
+            direct = (mac_src is None or mac_src == srcn)
         # v1.1.0: kazdy adres z naglowkow - nadawca, adresat, ostatni skok, routery na trasie
         reg.seen_addr(srcn, "nadawca")
         reg.seen_addr(dstn, "adresat")
-        if not direct:
+        if not direct and mac_src is not None:
             reg.seen_addr(mac_src, "router (przekazuje)")
         for rl in info.get("relays") or []:
             reg.seen_addr(rl, "router na trasie")
@@ -1917,8 +2465,9 @@ def run(cfg, source):
         if not direct:
             # router, ktory przekazal ramke - obecnosc i sila JEGO sygnalu
             reg.router_forwarded += 1
-            reg.update(hop_ieee, mac_src, [], lqi=lqi, rssi=rssi)
-            reg.learn(mac_src, hop_ieee)
+            if mac_src is not None:
+                reg.update(hop_ieee, mac_src, [], lqi=lqi, rssi=rssi)
+                reg.learn(mac_src, hop_ieee)
             lqi = rssi = None                     # sygnal nadawcy nieznany (nie slyszymy go)
         if info.get("nwk_cmd"):
             reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)   # polecenie NWK (np. stan laczy)
@@ -1937,6 +2486,10 @@ def run(cfg, source):
         if not ap:
             if aps_secured(pt):
                 reg.aps_sec_frames += 1
+            if len(pt) > 5 and (pt[0] & 0x20) and (pt[0] & 3) in (0, 1):
+                # v1.2.0: APS szyfrowane kluczem laczy (dane albo polecenie, np. Transport Key)
+                src_air = bytes.fromhex(ieee)[::-1] if not is_tmp(ieee) else None
+                handle_aps_sec(pt[:-4], src_air, srcn)
             reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)
             continue
         cluster, src_ep, zcl, profile = ap

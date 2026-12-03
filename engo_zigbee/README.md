@@ -52,6 +52,23 @@ restart dodatku ich nie kasuje.
 - Dziennik `[stan]`: adresy w sieci, ramki przez routery, polecenia z aplikacji, ramki APS
   szyfrowane kluczem łącza (tych nie da się odczytać kluczem sieci).
 
+## 🧪 Test odbioru (1.2.0-beta1, wersja testowa)
+Sekcja na pulpicie nad kafelkami:
+- **ACK bez ramki** – bramka / router potwierdził ramkę, której sniffer nie usłyszał (ile ginie).
+- **Nadajniki** – dla każdego nadajnika (ostatni skok radiowy): ramki, utracone (luki w numerach MAC),
+  powtórzenia, RSSI średnie / min / maks. **Urządzenia** – luki w numerach NWK nadawcy (orientacyjnie).
+- **CRC zły / odzyskane przez MIC** – opcja `crc_recover` (domyślnie wł.): ramka z błędną sumą CRC
+  jest przyjmowana tylko, gdy przejdzie sprawdzenie MIC (dane nieuszkodzone); nagłówek radiowy takiej
+  ramki nie jest używany (bez RSSI, ostatni skok z adresu w nagłówku bezpieczeństwa).
+- **Klucz ZigBeeAlliance09** – opcja `aps_known_keys` (domyślnie wł.): przy parowaniu urządzenia bramka
+  przesyła klucz sieci zaszyfrowany publicznym kluczem; dodatek go odczytuje i zapisuje w
+  `/data/keys_found.json` (bez wypisywania). Gdy bramka zmieni klucz – nowy jest używany od razu
+  i w dzienniku pojawia się `[klucz] … NOWY`.
+- **Pomiar porównawczy** – nazwa + czas (5–60 min) → ▶ Start; wynik zapisywany i porównywany
+  z innymi (np. „przy HA”, „przedłużacz 1 m”, „Wi‑Fi kanał 11”).
+- **⬇ Nagranie (pcap)** – ostatnie ok. 40 000 ramek (Wireshark: FCS format TI CC24xx).
+- Na kafelku: **odczyt … temu** (ostatni odczyt parametrów; w podpowiedzi odstępy między odczytami).
+
 ## Listwa ENGO ECB62-ZB (od 1.1.2)
 Raporty listwy (klaster Tuya 0xEF00) dekodowane wg mapy DP z zigbee2mqtt
 (`zigbee-herdsman-converters`, `src/devices/engo.ts`): DP 1–6 grzanie stref bezprzewodowych,

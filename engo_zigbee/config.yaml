@@ -1,5 +1,5 @@
-﻿name: ENGO ZigBee Bridge
-version: "1.1.2"
+name: ENGO ZigBee Bridge
+version: "1.2.0-beta1"
 slug: engo_zigbee
 description: Pasywny podsĹ‚uch termostatĂłw ENGO/Tuya ZigBee przez sniffer CC2531 (bez chmury, bez ruszania bramki)
 url: "https://local"
@@ -31,6 +31,8 @@ options:
   pan_id: "0x55da"
   mqtt_enabled: true
   availability_timeout: 60
+  crc_recover: true
+  aps_known_keys: true
   device_names: []
 schema:
   channel: int(11,26)
@@ -38,6 +40,8 @@ schema:
   pan_id: str
   mqtt_enabled: bool
   availability_timeout: int(0,1440)
+  crc_recover: bool
+  aps_known_keys: bool
   device_names:
     - ieee: str
       name: str

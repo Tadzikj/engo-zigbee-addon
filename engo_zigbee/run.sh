@@ -9,6 +9,9 @@ CHANNEL=$(bashio::config 'channel')
 NETKEY=$(bashio::config 'network_key')
 PANID=$(bashio::config 'pan_id')
 AVAIL=$(bashio::config 'availability_timeout' 60)
+# v1.2.0: diagnostyka odbioru (beta)
+CRCREC=true; bashio::config.false 'crc_recover' && CRCREC=false
+APSKEYS=true; bashio::config.false 'aps_known_keys' && APSKEYS=false
 
 # Klucz sieci: tylko z zakladki Konfiguracja (32 znaki hex, spacje dozwolone)
 NETKEY=$(echo "$NETKEY" | tr -d ' :')
@@ -50,6 +53,8 @@ jq -n \
   --arg mu "$MQTT_USER" \
   --arg mpw "$MQTT_PASS" \
   --argjson avail "${AVAIL:-60}" \
+  --argjson crcrec "$CRCREC" \
+  --argjson apskeys "$APSKEYS" \
   '{
      channel: $channel,
      network_key: $key,
@@ -63,7 +68,9 @@ jq -n \
        base_topic: "engo", discovery_prefix: "homeassistant"
      },
      devices: $devices,
-     availability_timeout: $avail
+     availability_timeout: $avail,
+     crc_recover: $crcrec,
+     aps_known_keys: $apskeys
    }' > "$CFG"
 
 bashio::log.info "Kanal ZigBee: ${CHANNEL} | PAN: ${PANID}"
