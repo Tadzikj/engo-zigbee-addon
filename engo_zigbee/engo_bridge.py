@@ -761,7 +761,7 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
  .btn{background:var(--acc);color:#fff;border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer}
  .btn:hover{filter:brightness(1.1)}
  .warn{background:#3b220b;color:#fcd9a6;border-bottom:1px solid #6b4312;padding:9px 18px;font-size:13px;display:none}
- .grid{padding:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px}
+ .grid{padding:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px;align-items:start}
  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;transition:.15s}
  .card:hover{border-color:#34507e}
  .chead{display:flex;align-items:center;gap:11px;padding:13px 14px 9px}
@@ -781,9 +781,20 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
  .row{display:flex;justify-content:space-between;font-size:12.5px;padding:4px 0;border-top:1px solid var(--line)}
  .row .k{color:var(--mut)}
  .row .v{font-variant-numeric:tabular-nums}
- details{padding:0 14px 12px}
- summary{font-size:11px;color:var(--mut);cursor:pointer;user-select:none}
- details pre{font-size:11px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px;overflow:auto;margin:8px 0 0}
+ details{padding:0 14px 10px}
+ summary{font-size:11.5px;color:var(--mut);cursor:pointer;user-select:none;list-style:none;padding:4px 0}
+ summary::-webkit-details-marker{display:none}
+ summary::before{content:'▸ ';display:inline-block;width:12px;transition:transform .15s}
+ details[open]>summary::before{transform:rotate(90deg)}
+ summary:hover{color:var(--txt)}
+ summary .cnt{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:0 7px;margin-left:4px;font-size:10.5px}
+ details pre{font-size:11px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px;overflow:auto;margin:6px 0 0;white-space:pre-wrap;word-break:break-all}
+ /* v1.0.9: najwazniejsze stany jako etykiety, reszta w rozwijanej liscie */
+ .chips{display:flex;flex-wrap:wrap;gap:6px;padding:2px 14px 8px}
+ .chip{font-size:11.5px;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:3px 9px;color:var(--mut)}
+ .chip b{color:var(--txt);font-weight:600}
+ .chip.on b{color:var(--ok)}
+ details .exp{padding:2px 0 2px}
  .foot{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);padding:8px 14px;border-top:1px solid var(--line);background:var(--panel2)}
  .st{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle}
  .st.ok{background:var(--ok)} .st.old{background:var(--warn)} .st.dead{background:var(--bad)}
@@ -821,6 +832,12 @@ async function saveName(ieee){
  EDIT=null;tick();
 }
 function nameKey(ev,ieee){if(ev.key==='Enter')saveName(ieee);if(ev.key==='Escape'){EDIT=null;render();}}
+// v1.0.9: rozwiniete sekcje kafelkow (przetrwaja odswiezanie co 3 s i przeladowanie strony)
+let OPEN=new Set(); try{OPEN=new Set(JSON.parse(localStorage.getItem('engo_open')||'[]'));}catch(e){}
+function tog(el){const k=el.dataset.k; if(el.open)OPEN.add(k); else OPEN.delete(k);
+ try{localStorage.setItem('engo_open',JSON.stringify([...OPEN]));}catch(e){}}
+function op(k){return OPEN.has(k)?' open':'';}
+const CHIPS=['state','running_state','mode','system_mode','eco_mode','child_lock','battery','humidity'];
 function render(){
  const q=(document.getElementById('q').value||'').toLowerCase();
  const g=document.getElementById('grid'); g.innerHTML='';
@@ -828,10 +845,13 @@ function render(){
   if(q && !(d.name.toLowerCase().includes(q)||d.ieee.includes(q)||(d.type||'').includes(q)))continue;
   const s=d.sensors||{};
   const temp=s.temperature, set=s.setpoint||s.setpoint_alt;
-  let rows='';
+  let rows='', nrows=0, chips='';
+  const fv=x=> x.value===true?'wł.':x.value===false?'wył.':esc(x.value)+esc(x.unit||'');
+  for(const k of CHIPS){ if(s[k]) chips+=`<span class="chip${s[k].value===true||s[k].value==='grzeje'?' on':''}">${esc(s[k].label)}: <b>${fv(s[k])}</b></span>`; }
   for(const k in s){
    if(['temperature','setpoint','setpoint_alt'].includes(k))continue;
-   rows+=`<div class="row"><span class="k">${esc(s[k].label)}</span><span class="v">${esc(s[k].value)}${esc(s[k].unit||'')}</span></div>`;
+   rows+=`<div class="row"><span class="k">${esc(s[k].label)}</span><span class="v">${fv(s[k])}</span></div>`;
+   nrows++;
   }
   const cl=d.clusters||{}; let clh='';
   for(const c in cl){clh+=`${c} ${esc(cl[c].name||'')} ×${cl[c].n}: ${esc(cl[c].last||'')}\n`;}
@@ -851,8 +871,10 @@ function render(){
       <div class="sig"><div class="bars">${bars(d.lqi)}</div><div class="sigtxt">${d.lqi!=null?('LQI '+d.lqi):''}${d.rssi!=null?(' · '+d.rssi+'dBm'):''}</div></div>
     </div>
     ${big}
-    <div class="exp">${rows||'<div class="row"><span class="k">brak dodatkowych parametrów w tym oknie</span></div>'}</div>
-    <details><summary>surowe dane (DP Tuya, klastry ZigBee)</summary><pre>DP: ${esc(JSON.stringify(d.raw_dps))}\nZCL: ${esc(JSON.stringify(d.zcl_raw||{}))}\n${clh||'brak ramek z danymi aplikacji'}</pre></details>
+    ${chips?`<div class="chips">${chips}</div>`:''}
+    ${nrows?`<details data-k="p:${d.ieee}" ontoggle="tog(this)"${op('p:'+d.ieee)}><summary>Parametry <span class="cnt">${nrows}</span></summary><div class="exp">${rows}</div></details>`
+           :'<div style="font-size:11.5px;color:var(--mut);padding:4px 14px 10px">brak parametrów – czekam na odczyt</div>'}
+    <details data-k="r:${d.ieee}" ontoggle="tog(this)"${op('r:'+d.ieee)}><summary>Surowe dane (DP Tuya, klastry ZigBee)</summary><pre>DP: ${esc(JSON.stringify(d.raw_dps))}\nZCL: ${esc(JSON.stringify(d.zcl_raw||{}))}\n${clh||'brak ramek z danymi aplikacji'}</pre></details>
     <div class="foot">
       <span><span class="st ${stCls(d.last_seen_ago)}"></span>${TYPEPL[d.type]||d.type}</span>
       <span>${d.msgs||0} wiad. · ${d.last_seen_ago}s temu</span>
@@ -1242,7 +1264,7 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
-        print("[start] ENGO ZigBee Bridge 1.0.8", file=sys.stderr)
+        print("[start] ENGO ZigBee Bridge 1.0.9", file=sys.stderr)
         usb_check()
         run(cfg, frames_from_whsniff(cfg))
 
