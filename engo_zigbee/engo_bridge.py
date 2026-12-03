@@ -66,7 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG = {
     "channel": 15,                       # <-- kanal ZigBee do podsluchu
-    "network_key": "793a8f3f9741fb8e9dcce8bf731f2bf0",
+    "network_key": "",                   # wpisz w konfiguracji (nie trzymac w repozytorium)
     "pan_id": "0x55da",                  # filtr PAN (null = bez filtra)
     "whsniff_path": "whsniff",           # sciezka do binarki whsniff
     "web_host": "0.0.0.0",
@@ -305,6 +305,7 @@ class Registry:
         self.devices = {}            # ieee -> dict
         self.last_decrypt_ok = 0.0
         self.frames_total = 0
+        self.frames_crc_ok = 0          # v1.0.5: ramki z poprawna suma kontrolna
         self.frames_decrypted = 0
         self.started = time.time()
 
@@ -410,9 +411,18 @@ class MqttBridge:
             self.enabled = False
             return
         try:
-            self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+            self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         except (AttributeError, TypeError):
             self.client = mqtt.Client()
+
+        # v1.0.5: wynik polaczenia w logu (dotad brak informacji, czy MQTT dziala)
+        def _on_connect(client, userdata, flags, rc, *a):
+            ok = (rc == 0) if isinstance(rc, int) else not getattr(rc, "is_failure", False)
+            print(f"[mqtt] polaczenie z {self.cfg['host']}:{self.cfg.get('port', 1883)}: "
+                  f"{'OK' if ok else 'BLAD ' + str(rc)}", file=sys.stderr)
+            if ok:
+                self._announced.clear()   # po ponownym polaczeniu wyslij discovery jeszcze raz
+        self.client.on_connect = _on_connect
         if self.cfg.get("username"):
             self.client.username_pw_set(self.cfg["username"], self.cfg.get("password", ""))
         self.client.connect_async(self.cfg["host"], int(self.cfg.get("port", 1883)), 60)
@@ -702,9 +712,65 @@ def frames_from_psd(path):
 
 
 # ---------------------------------------------------------------------------
+# v1.0.5: diagnostyka - USB przy starcie i stan co 60 s w logu dodatku
+# ---------------------------------------------------------------------------
+def usb_check():
+    """Wypisuje urzadzenia TI (VID 0451) widoczne w kontenerze. CC2531 z firmware
+    sniffera = 0451:16ae; 0451:16a8 = CC2531 z firmware koordynatora (nie nadaje sie)."""
+    base = "/sys/bus/usb/devices"
+    found = []
+    try:
+        for d in os.listdir(base):
+            p = os.path.join(base, d)
+            try:
+                vid = open(os.path.join(p, "idVendor")).read().strip()
+                pid = open(os.path.join(p, "idProduct")).read().strip()
+            except Exception:
+                continue
+            if vid == "0451":
+                found.append(pid)
+    except Exception as e:
+        print(f"[usb] nie moge odczytac {base}: {e}", file=sys.stderr)
+        return
+    if "16ae" in found:
+        print("[usb] CC2531 (firmware sniffera, 0451:16ae) - widoczny w kontenerze.", file=sys.stderr)
+    elif "16a8" in found:
+        print("[usb] BLAD: CC2531 ma firmware KOORDYNATORA (0451:16a8), nie sniffera. "
+              "Wgraj firmware sniffera TI (sniffer_fw_cc2531).", file=sys.stderr)
+    elif found:
+        print(f"[usb] urzadzenia TI: {', '.join('0451:' + x for x in found)} - brak 0451:16ae (sniffer).",
+              file=sys.stderr)
+    else:
+        print("[usb] BLAD: nie widze CC2531 w kontenerze. Sprawdz, czy dongiel jest wpiety do "
+              "maszyny z HA (Ustawienia -> System -> Sprzet) i czy dodatek ma dostep do USB.",
+              file=sys.stderr)
+
+
+def status_loop(reg, every=60):
+    """Co `every` s jedna linia stanu; podpowiedz, gdy ramki sa, a nic sie nie odszyfrowuje."""
+    while True:
+        time.sleep(every)
+        with reg.lock:
+            n_dev = len(reg.devices)
+            n_th = sum(1 for d in reg.devices.values()
+                       if "temperature" in d.get("sensors", {}))
+        line = (f"[stan] ramki {reg.frames_total} | CRC OK {reg.frames_crc_ok} | "
+                f"odszyfr. {reg.frames_decrypted} | urzadzen {n_dev} (z temp. {n_th})")
+        if reg.frames_total == 0:
+            line += " -> brak ramek z sniffera (USB / firmware / whsniff)"
+        elif reg.frames_crc_ok > 20 and reg.frames_decrypted == 0:
+            line += (" -> ramki sa, ale nic sie nie odszyfrowuje: zly network_key "
+                     "(bramka zmienila klucz?) albo inna siec na tym kanale")
+        print(line, file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Glowna petla
 # ---------------------------------------------------------------------------
 def run(cfg, source):
+    if not cfg.get("network_key"):
+        print("BLAD: brak network_key w konfiguracji.", file=sys.stderr)
+        sys.exit(1)
     key = bytes.fromhex(cfg["network_key"].replace(" ", ""))
     pan_filter = None
     if cfg.get("pan_id"):
@@ -717,6 +783,7 @@ def run(cfg, source):
     srv = ThreadingHTTPServer((cfg["web_host"], int(cfg["web_port"])), make_handler(reg))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"[web] pulpit: http://{cfg['web_host']}:{cfg['web_port']}/", file=sys.stderr)
+    threading.Thread(target=status_loop, args=(reg,), daemon=True).start()
 
     for m in source:
         reg.frames_total += 1
@@ -730,6 +797,7 @@ def run(cfg, source):
             crc_ok = bool((m[-1] >> 7) & 1)
         if not crc_ok:
             continue   # pomijamy ramki z bledna suma kontrolna (szum/zaklocenia)
+        reg.frames_crc_ok += 1
         r = decrypt_nwk(m, key)
         if not r:
             continue
@@ -780,6 +848,8 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
+        print("[start] ENGO ZigBee Bridge 1.0.5", file=sys.stderr)
+        usb_check()
         run(cfg, frames_from_whsniff(cfg))
 
 

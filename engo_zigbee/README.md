@@ -22,7 +22,14 @@ Odszyfrowuje ruch kluczem sieci i:
 
 ## Konfiguracja (zakładka „Konfiguracja” dodatku)
 - **channel** — kanał ZigBee (Twoja bramka: **15**). Tu zmieniasz kanał podsłuchu.
-- **network_key** — klucz sieci (już wpisany). Jeśli odczyty znikną → patrz niżej.
+- **network_key** — klucz sieci (32 znaki hex). **Nie jest wpisany w repozytorium** – wpisz go tutaj
+  (bez klucza dodatek się nie uruchomi). Jeśli odczyty znikną → patrz niżej.
+
+## Diagnostyka w dzienniku (od 1.0.5)
+- `[usb] …` przy starcie – czy kontener widzi CC2531 z firmware sniffera (0451:16ae).
+- `[stan] ramki … | CRC OK … | odszyfr. … | urzadzen …` co 60 s:
+  ramki = 0 → problem z USB/whsniff; ramki są, odszyfr. = 0 → zły klucz albo kanał.
+- `[mqtt] polaczenie … OK/BLAD` – czy czujniki mogą trafić do HA.
 - **pan_id** — identyfikator sieci (filtr), u Ciebie `0x55da`.
 - **mqtt_enabled** — `true` = czujniki wchodzą do HA (wymaga dodatku **Mosquitto broker** + integracji MQTT).
 - **device_names** — lista `ieee → nazwa pokoju`. Po pierwszym uruchomieniu zobacz na pulpicie,

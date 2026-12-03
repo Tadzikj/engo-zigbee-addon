@@ -9,6 +9,13 @@ CHANNEL=$(bashio::config 'channel')
 NETKEY=$(bashio::config 'network_key')
 PANID=$(bashio::config 'pan_id')
 
+# Klucz sieci: tylko z zakladki Konfiguracja (32 znaki hex, spacje dozwolone)
+NETKEY=$(echo "$NETKEY" | tr -d ' :')
+if ! echo "$NETKEY" | grep -Eq '^[0-9a-fA-F]{32}$'; then
+  bashio::log.fatal "Brak lub bledny klucz sieci (network_key). Wpisz 32 znaki hex w zakladce Konfiguracja dodatku, zapisz i uruchom ponownie."
+  exit 1
+fi
+
 # Mapa urzadzen: lista {ieee,name} -> obiekt {ieee: name}
 DEVICES=$(jq -c '[.device_names[]? | {(.ieee): .name}] | add // {}' "$OPT")
 
