@@ -1,0 +1,61 @@
+#!/usr/bin/with-contenv bashio
+# Start dodatku ENGO ZigBee Bridge: buduje config.json z opcji HA i uruchamia aplikacje.
+set -e
+
+OPT=/data/options.json
+CFG=/tmp/config.json
+
+CHANNEL=$(bashio::config 'channel')
+NETKEY=$(bashio::config 'network_key')
+PANID=$(bashio::config 'pan_id')
+
+# Mapa urzadzen: lista {ieee,name} -> obiekt {ieee: name}
+DEVICES=$(jq -c '[.device_names[]? | {(.ieee): .name}] | add // {}' "$OPT")
+
+# MQTT - jesli wlaczone, bierz dane z uslugi MQTT w HA (dodatek Mosquitto)
+MQTT_ENABLED=false
+MQTT_HOST="core-mosquitto"
+MQTT_PORT=1883
+MQTT_USER=""
+MQTT_PASS=""
+if bashio::config.true 'mqtt_enabled'; then
+  MQTT_ENABLED=true
+  if bashio::services.available 'mqtt'; then
+    MQTT_HOST=$(bashio::services 'mqtt' 'host')
+    MQTT_PORT=$(bashio::services 'mqtt' 'port')
+    MQTT_USER=$(bashio::services 'mqtt' 'username')
+    MQTT_PASS=$(bashio::services 'mqtt' 'password')
+    bashio::log.info "MQTT z HA: ${MQTT_HOST}:${MQTT_PORT}"
+  else
+    bashio::log.warning "MQTT wlaczony, ale usluga MQTT niedostepna. Zainstaluj i skonfiguruj dodatek Mosquitto."
+  fi
+fi
+
+jq -n \
+  --argjson channel "$CHANNEL" \
+  --arg key "$NETKEY" \
+  --arg pan "$PANID" \
+  --argjson devices "$DEVICES" \
+  --arg men "$MQTT_ENABLED" \
+  --arg mh "$MQTT_HOST" \
+  --argjson mp "$MQTT_PORT" \
+  --arg mu "$MQTT_USER" \
+  --arg mpw "$MQTT_PASS" \
+  '{
+     channel: $channel,
+     network_key: $key,
+     pan_id: $pan,
+     whsniff_path: "whsniff",
+     web_host: "0.0.0.0",
+     web_port: 8777,
+     mqtt: {
+       enabled: ($men == "true"),
+       host: $mh, port: $mp, username: $mu, password: $mpw,
+       base_topic: "engo", discovery_prefix: "homeassistant"
+     },
+     devices: $devices
+   }' > "$CFG"
+
+bashio::log.info "Kanal ZigBee: ${CHANNEL} | PAN: ${PANID}"
+bashio::log.info "Start mostka ENGO ZigBee..."
+exec python3 /app/engo_bridge.py --config "$CFG"

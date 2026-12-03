@@ -1,0 +1,40 @@
+name: ENGO ZigBee Bridge
+version: "1.0.3"
+slug: engo_zigbee
+description: Pasywny podsłuch termostatów ENGO/Tuya ZigBee przez sniffer CC2531 (bez chmury, bez ruszania bramki)
+url: "https://local"
+arch:
+  - aarch64
+  - armv7
+  - armhf
+  - amd64
+  - i386
+init: false
+startup: application
+boot: auto
+# Panel w pasku bocznym HA (Ingress) - klikasz i masz pulpit urzadzen:
+ingress: true
+ingress_port: 8777
+panel_icon: mdi:radiator
+panel_title: ENGO ZigBee
+# Dostep do sniffera USB CC2531:
+usb: true
+udev: true
+full_access: true
+# Automatyczne wykorzystanie brokera MQTT z HA (dodatek Mosquitto):
+services:
+  - mqtt:want
+options:
+  channel: 15
+  network_key: "793a8f3f9741fb8e9dcce8bf731f2bf0"
+  pan_id: "0x55da"
+  mqtt_enabled: true
+  device_names: []
+schema:
+  channel: int(11,26)
+  network_key: str
+  pan_id: str
+  mqtt_enabled: bool
+  device_names:
+    - ieee: str
+      name: str
