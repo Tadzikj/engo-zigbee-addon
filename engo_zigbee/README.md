@@ -52,6 +52,14 @@ restart dodatku ich nie kasuje.
 - Dziennik `[stan]`: adresy w sieci, ramki przez routery, polecenia z aplikacji, ramki APS
   szyfrowane kluczem łącza (tych nie da się odczytać kluczem sieci).
 
+## Urządzenia tymczasowe (od 1.1.1)
+Gdy pełny adres IEEE nadawcy nie jest jeszcze znany, kafelek ma adres tymczasowy
+`0x0000000000ff<adres krótki>`. Takie urządzenie **nie jest wysyłane do HA/MQTT**. Gdy adres
+zostanie poznany, odczyty i nadana nazwa przechodzą na właściwe urządzenie (w nazwie adres
+tymczasowy zamieniany na prawdziwy), a tematy MQTT i encje tymczasowego są usuwane.
+Encje z adresem `engo_00_00_00_00_00_ff_…` pozostawione przez wersje < 1.1.1 są usuwane
+automatycznie po starcie (historia w HA zostaje).
+
 ## Co słyszy sniffer
 Sniffer odbiera tylko to, co **nadano w jego zasięgu radiowym**. Ramki z dalszych urządzeń są
 odczytane, jeśli przekazuje je router w zasięgu sniffera (od 1.0.8 przypisywane właściwemu nadawcy).
