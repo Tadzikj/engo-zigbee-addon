@@ -803,8 +803,12 @@ def status_loop(reg, every=60):
             print(f"[probka] {s}", file=sys.stderr)
         if reg.frames_total == 0:
             line += " -> brak ramek z sniffera (USB / firmware / whsniff)"
+        elif reg.frames_crc_ok > 20 and not pans:
+            # v1.0.7: same krotkie ramki MAC (ACK / Data Request), zero ramek danych
+            line += (" -> slychac tylko krotkie ramki MAC, brak ramek danych: slaby zasieg "
+                     "sniffera (przedluzacz USB, blizej bramki/termostatow, z dala od USB 3.0)")
         elif reg.frames_crc_ok > 20 and reg.frames_decrypted == 0:
-            line += (" -> ramki sa, ale nic sie nie odszyfrowuje: zly network_key "
+            line += (" -> ramki danych sa, ale nic sie nie odszyfrowuje: zly network_key "
                      "(bramka zmienila klucz?) albo inna siec na tym kanale")
         print(line, file=sys.stderr)
 
@@ -837,7 +841,8 @@ def run(cfg, source):
         lqi = rssi = None
         crc_ok = True
         if len(m) >= 2:
-            rssi = m[-2] - 256 if m[-2] > 127 else m[-2]
+            # v1.0.7: bajt RSSI z CC2531 ma przesuniecie -73 dB (TI SWRU187) -> dBm
+            rssi = (m[-2] - 256 if m[-2] > 127 else m[-2]) - 73
             lqi = m[-1] & 0x7f
             crc_ok = bool((m[-1] >> 7) & 1)
         if not crc_ok:
@@ -894,7 +899,7 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
-        print("[start] ENGO ZigBee Bridge 1.0.6", file=sys.stderr)
+        print("[start] ENGO ZigBee Bridge 1.0.7", file=sys.stderr)
         usb_check()
         run(cfg, frames_from_whsniff(cfg))
 
