@@ -39,6 +39,19 @@ Nazwa musi być unikalna. Pusta nazwa = powrót do nazwy z `device_names` / domy
 Od 1.0.10 lista urządzeń i ostatnie odczyty zapisują się w `/data/devices.json` (co 60 s) –
 restart dodatku ich nie kasuje.
 
+## Rozszerzone wykrywanie (od 1.1.0)
+- **Sieć: adresy urządzeń widziane w ruchu** (rozwijana sekcja nad kafelkami, licznik w nagłówku):
+  każdy adres z ruchu sieci – nadawca, adresat, router przekazujący ramkę, router na trasie
+  (source route, Route Record), sąsiad routera (Link Status) – także urządzeń, których ramek sniffer
+  nie słyszy. „bez IEEE” = adres, dla którego pełny adres urządzenia nie jest jeszcze znany.
+- Pełne adresy IEEE także z ZDO: ogłoszenie urządzenia (Device Announce), odpowiedzi adresowe,
+  tablica sąsiadów; adres krótki zmieniony po ponownym dołączeniu jest aktualizowany.
+- Na kafelku „przez …” – router, od którego sniffer słyszy ramki urządzenia.
+- **📱 przy wartości** – polecenie z aplikacji ENGO (np. nowa nastawa) usłyszane od bramki;
+  termostat jeszcze nie potwierdził. Raport termostatu zastępuje je zwykłą wartością.
+- Dziennik `[stan]`: adresy w sieci, ramki przez routery, polecenia z aplikacji, ramki APS
+  szyfrowane kluczem łącza (tych nie da się odczytać kluczem sieci).
+
 ## Co słyszy sniffer
 Sniffer odbiera tylko to, co **nadano w jego zasięgu radiowym**. Ramki z dalszych urządzeń są
 odczytane, jeśli przekazuje je router w zasięgu sniffera (od 1.0.8 przypisywane właściwemu nadawcy).

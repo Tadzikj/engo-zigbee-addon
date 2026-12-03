@@ -90,7 +90,7 @@ DEFAULT_CONFIG = {
     # 0 = bez dostepnosci (encje zawsze dostepne)
     "availability_timeout": 60
 }
-APP_VERSION = "1.0.12"
+APP_VERSION = "1.1.0"
 
 
 def load_config(path):
@@ -205,6 +205,8 @@ def decrypt_nwk(m, key, info=None):
         srcn = p[4] | (p[5] << 8)
         j = 8
         if (nfc >> 11) & 1:      # dst IEEE
+            if info is not None:
+                info["nwk_dst_ieee"] = p[j:j + 8][::-1].hex()   # v1.1.0
             j += 8
         if (nfc >> 12) & 1:      # src IEEE
             if info is not None:
@@ -215,6 +217,9 @@ def decrypt_nwk(m, key, info=None):
             info["nwk_cmd"] = (nfc & 0x3) == 1
         if (nfc >> 10) & 1:      # source route
             rc = p[j]
+            if info is not None:  # v1.1.0: routery na trasie (lista przekaznikow)
+                info["relays"] = [p[j + 2 + 2 * k] | (p[j + 3 + 2 * k] << 8)
+                                  for k in range(rc) if j + 3 + 2 * k < len(p)]
             j += 1 + 2 * rc + 1
         aux = p[j:]
         if len(aux) < 14:
@@ -278,6 +283,64 @@ def parse_aps(pt):
             i += 1
     zcl = pt[i:-4] if len(pt) - i > 4 else b""   # bez MIC (4 B)
     return cluster, src_ep, zcl, profile
+
+
+def aps_secured(pt):
+    """v1.1.0: ramka danych APS zaszyfrowana kluczem laczy (APS security) - nie do odczytu."""
+    return len(pt) >= 1 and (pt[0] & 0x3) == 0 and bool(pt[0] & 0x20)
+
+
+def parse_zdo(cluster, payload):
+    """v1.1.0: ZDO z parami adres krotki <-> IEEE. Zwraca liste (short, ieee_hex, zrodlo).
+    0x0013 Device Announce: seq, NWK(2), IEEE(8), capability
+    0x8000/0x8001 NWK_addr_rsp / IEEE_addr_rsp: seq, status, IEEE(8), NWK(2), ...
+    0x8031 Mgmt_Lqi_rsp: seq, status, total, start, count, wpisy po 22 B
+      (ExtPAN 8, IEEE 8, NWK 2, typ/relacja 1, permit 1, glebokosc 1, LQI 1)."""
+    b = payload or b""
+    out = []
+    try:
+        if cluster == 0x0013 and len(b) >= 11:
+            out.append((b[1] | (b[2] << 8), b[3:11][::-1].hex(), "announce"))
+        elif cluster in (0x8000, 0x8001) and len(b) >= 12 and b[1] == 0:
+            out.append((b[10] | (b[11] << 8), b[2:10][::-1].hex(), "addr_rsp"))
+        elif cluster == 0x8031 and len(b) >= 5 and b[1] == 0:
+            n = b[4]
+            for k in range(n):
+                o = 5 + 22 * k
+                if o + 22 > len(b):
+                    break
+                ieee = b[o + 8:o + 16][::-1].hex()
+                short = b[o + 16] | (b[o + 17] << 8)
+                if ieee not in ("0000000000000000", "ffffffffffffffff"):
+                    out.append((short, ieee, "lqi_rsp"))
+    except IndexError:
+        pass
+    return out
+
+
+def parse_nwk_cmd(pt):
+    """v1.1.0: polecenia NWK (ladunek bez 4 B MIC). Zwraca (nazwa, dane) albo None.
+    0x08 Link Status: opcje (bity 0-4 liczba wpisow), wpisy po 3 B: adres sasiada (2),
+      koszt laczy (bity 0-2 przychodzace, 4-6 wychodzace) - router podaje swoich sasiadow;
+    0x05 Route Record: liczba, lista przekaznikow (po 2 B) - trasa ramki do koncentratora."""
+    b = pt[:-4] if len(pt) > 4 else b""
+    if not b:
+        return None
+    cmd = b[0]
+    if cmd == 0x08 and len(b) >= 2:
+        n = b[1] & 0x1f
+        nb = {}
+        for k in range(n):
+            o = 2 + 3 * k
+            if o + 3 > len(b):
+                break
+            nb[b[o] | (b[o + 1] << 8)] = {"in": b[o + 2] & 0x7, "out": (b[o + 2] >> 4) & 0x7}
+        return "link_status", nb
+    if cmd == 0x05 and len(b) >= 2:
+        n = b[1]
+        return "route_record", [b[2 + 2 * k] | (b[3 + 2 * k] << 8)
+                                for k in range(n) if 3 + 2 * k < len(b)]
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -394,8 +457,10 @@ def zcl_items(cluster, attrs):
     return res
 
 
-def parse_tuya_dps(zcl):
-    """Dekoduje rekordy DP z ladunku Tuya (klaster 0xEF00). Zwraca liste (dp, typ, wartosc)."""
+def parse_tuya_dps(zcl, cmds=(0x01, 0x02, 0x06)):
+    """Dekoduje rekordy DP z ladunku Tuya (klaster 0xEF00). Zwraca liste (dp, typ, wartosc).
+    v1.1.0: `cmds` - przyjmowane polecenia; domyslnie odpowiedz/raport urzadzenia,
+    (0x00,) = polecenie ustawienia DP wyslane przez bramke (zmiana z aplikacji ENGO)."""
     if len(zcl) < 4:
         return None
     fc = zcl[0]
@@ -406,7 +471,7 @@ def parse_tuya_dps(zcl):
         return None
     cmd = zcl[k + 1]
     k += 2
-    if cmd not in (0x01, 0x02, 0x06):   # set / report / report(active)
+    if cmd not in cmds:   # 0x01 odpowiedz / 0x02 raport / 0x06 raport aktywny; 0x00 ustawienie
         return None
     body = zcl[k:]
     o = 2  # pomijamy 2-bajtowy numer sekwencji Tuya
@@ -481,6 +546,25 @@ DP_MAP = {
 MODE_NAMES = {0: "reczny", 1: "auto/program", 2: "program", 3: "eco"}
 
 
+def dp_sensor(dp, val):
+    """DP Tuya -> (klucz, {label, value, unit, dp}) wg DP_MAP (v1.1.0: wydzielone z update)."""
+    meta = DP_MAP.get(dp)
+    if not meta:
+        return f"dp_{dp}", {"label": f"DP {dp}", "value": val, "unit": "", "dp": dp}
+    key, label, conv, unit = meta
+    if conv == "div10" and isinstance(val, int):
+        v = round(val / 10.0, 1)
+    elif conv == "bool":
+        v = bool(val)
+    elif conv == "enum":
+        v = MODE_NAMES.get(val, val) if dp == 2 else val
+    elif conv == "sched":
+        v = decode_schedule(val) if isinstance(val, str) else val
+    else:
+        v = val
+    return key, {"label": label, "value": v, "unit": unit, "dp": dp}
+
+
 def fmt_ieee(hexstr):
     return ":".join(hexstr[i:i + 2] for i in range(0, 16, 2))
 
@@ -534,6 +618,15 @@ class Registry:
             "/data/names.json" if os.path.isdir("/data") else os.path.join(HERE, "names.json"))
         self.names = {}
         self.short2ieee = {}            # v1.0.8: krotki adres NWK -> IEEE (hex)
+        # v1.1.0: rozszerzone wykrywanie urzadzen za routerami
+        self.ieee2short = {}            # IEEE (hex) -> krotki adres NWK
+        self.via = {}                   # IEEE nadawcy -> IEEE routera, ktory ramke przekazal (ostatni skok)
+        self.neighbors = {}             # IEEE routera -> {krotki adres sasiada: {"in","out","ts"}} (Link Status)
+        self.addr_seen = {}             # krotki adres -> {"how": {zrodlo: liczba}, "ts": czas} - kazdy adres w ruchu
+        self.unresolved_nwk = defaultdict(int)   # krotki adres nadawcy bez znanego IEEE -> liczba ramek
+        self.aps_sec_frames = 0         # ramki APS szyfrowane kluczem laczy (nie do odczytu)
+        self.router_forwarded = 0       # ramki uslyszane od routera przekazujacego (nie od nadawcy)
+        self.app_cmds = 0               # polecenia Tuya z koordynatora (zmiany z aplikacji ENGO)
         try:
             with open(self.names_file, "r", encoding="utf-8") as f:
                 self.names = json.load(f) or {}
@@ -571,8 +664,21 @@ class Registry:
         for s, ieee in (data.get("short2ieee") or {}).items():
             try:
                 self.short2ieee[int(s)] = ieee
+                self.ieee2short[ieee] = int(s)
             except ValueError:
                 pass
+        # v1.1.0: adresy widziane w ruchu i sasiedzi routerow
+        for s, a in (data.get("addr_seen") or {}).items():
+            try:
+                self.addr_seen[int(s)] = {"how": dict(a.get("how") or {}), "ts": float(a.get("ts") or 0)}
+            except (ValueError, AttributeError):
+                pass
+        for r, nb in (data.get("neighbors") or {}).items():
+            try:
+                self.neighbors[r] = {int(k): v for k, v in (nb or {}).items()}
+            except (ValueError, AttributeError):
+                pass
+        self.via = {k: v for k, v in (data.get("via") or {}).items() if isinstance(v, str)}
         print(f"[urzadzenia] wczytano {len(self.devices)} urzadzen z {self.devices_file}",
               file=sys.stderr)
 
@@ -580,7 +686,12 @@ class Registry:
         with self.lock:
             data = {"saved": time.time(),
                     "devices": json.loads(json.dumps(self.devices)),
-                    "short2ieee": {str(k): v for k, v in self.short2ieee.items()}}
+                    "short2ieee": {str(k): v for k, v in self.short2ieee.items()},
+                    # v1.1.0
+                    "addr_seen": {str(k): v for k, v in self.addr_seen.items()},
+                    "neighbors": {r: {str(k): v for k, v in nb.items()}
+                                  for r, nb in self.neighbors.items()},
+                    "via": dict(self.via)}
         tmp = self.devices_file + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
@@ -589,13 +700,26 @@ class Registry:
         except Exception as e:
             print(f"[urzadzenia] nie moge zapisac {self.devices_file}: {e}", file=sys.stderr)
 
-    def learn(self, short, ieee):
+    def learn(self, short, ieee, via=None):
         """v1.0.8: zapamietuje krotki adres -> IEEE; urzadzenie tymczasowe (IEEE nieznany)
-        laczy z prawdziwym, gdy IEEE sie wyjasni."""
-        if short is None or not ieee:
+        laczy z prawdziwym, gdy IEEE sie wyjasni.
+        v1.1.0: takze IEEE -> krotki adres (stare przypisanie adresu usuwane - adres moze
+        zmienic sie po ponownym dolaczeniu), router posredniczacy `via`; przy laczeniu
+        nowsze dane (wg last_seen) maja pierwszenstwo, scalane tez zcl_raw, model, sygnal."""
+        if short is None or not ieee or ieee.startswith("0000000000ff"):
             return
         with self.lock:
+            old = self.ieee2short.get(ieee)
+            if old is not None and old != short and self.short2ieee.get(old) == ieee:
+                self.short2ieee.pop(old, None)
+            prev = self.short2ieee.get(short)
+            if prev and prev != ieee:
+                self.ieee2short.pop(prev, None)
             self.short2ieee[short] = ieee
+            self.ieee2short[ieee] = short
+            if via and via != ieee and short != 0x0000:   # koordynator nie "przez router"
+                self.via[ieee] = via
+            self.unresolved_nwk.pop(short, None)
             tmp = "0000000000ff" + f"{short:04x}"
             t = self.devices.pop(tmp, None)
             if t:
@@ -605,11 +729,52 @@ class Registry:
                     t["name"] = self._name(ieee)
                     self.devices[ieee] = t
                 else:
-                    for k in ("sensors", "raw_dps", "clusters"):
-                        merged = dict(t.get(k, {}))
-                        merged.update(d.get(k, {}))
-                        d[k] = merged
+                    t_newer = t.get("last_seen", 0) >= d.get("last_seen", 0)
+                    for k in ("sensors", "raw_dps", "clusters", "zcl_raw"):
+                        a, b = (d, t) if t_newer else (t, d)
+                        merged = dict(a.get(k, {}))
+                        merged.update(b.get(k, {}))
+                        if merged:
+                            d[k] = merged
+                    for k in ("manufacturer", "model", "lqi", "rssi", "short"):
+                        if t.get(k) is not None and (d.get(k) is None or t_newer):
+                            d[k] = t[k]
+                    d["last_seen"] = max(d.get("last_seen", 0), t.get("last_seen", 0))
+                    d["first_seen"] = min(d.get("first_seen", time.time()),
+                                          t.get("first_seen", time.time()))
                     d["msgs"] = d.get("msgs", 0) + t.get("msgs", 0)
+
+    def seen_addr(self, short, how):
+        """v1.1.0: kazdy krotki adres urzadzenia widziany w ruchu (nadawca, adresat, router na
+        trasie, sasiad z Link Status...) - pokazuje, ile urzadzen jest naprawde w sieci,
+        takze tych, ktorych ramek sniffer nie slyszy."""
+        if short is None or short >= 0xfff8:      # adresy rozgloszeniowe
+            return
+        with self.lock:
+            a = self.addr_seen.setdefault(short, {"how": {}, "ts": 0})
+            a["how"][how] = a["how"].get(how, 0) + 1
+            a["ts"] = time.time()
+
+    def net_summary(self):
+        """v1.1.0: adresy w sieci: ile znanych z IEEE, lista adresow bez IEEE."""
+        with self.lock:
+            now = time.time()
+            rows = []
+            for s, a in self.addr_seen.items():
+                ieee = self.short2ieee.get(s)
+                dev = self.devices.get(ieee) if ieee else None
+                rows.append({"short": f"0x{s:04x}", "ieee": fmt_ieee(ieee) if ieee else None,
+                             "name": dev["name"] if dev else None,
+                             "how": a["how"], "ago": round(now - a["ts"], 0)})
+            rows.sort(key=lambda r: (r["ieee"] is not None, r["short"]))
+            return {"addresses": len(rows),
+                    "unresolved": sum(1 for r in rows if not r["ieee"]),
+                    "list": rows,
+                    "neighbors": {fmt_ieee(r): sorted(f"0x{k:04x}" for k in nb)
+                                  for r, nb in self.neighbors.items()},
+                    "router_forwarded": self.router_forwarded,
+                    "aps_sec_frames": self.aps_sec_frames,
+                    "app_cmds": self.app_cmds}
 
     def name_for(self, ieee):
         f = fmt_ieee(ieee)
@@ -659,7 +824,12 @@ class Registry:
             return "button"
         return "router"
 
-    def update(self, ieee, srcn, dps, lqi=None, rssi=None, cluster=None, zcl=None, items=None):
+    def update(self, ieee, srcn, dps, lqi=None, rssi=None, cluster=None, zcl=None, items=None,
+               app=False):
+        """app=True (v1.1.0): DP z polecenia bramki (zmiana w aplikacji ENGO) - wartosc zadana,
+        urzadzenie jej jeszcze nie potwierdzilo; nie liczy sie jako "uslyszane od urzadzenia"."""
+        if app:
+            return self._update_app(ieee, srcn, dps)
         with self.lock:
             d = self.devices.get(ieee)
             if d is None:
@@ -709,22 +879,27 @@ class Registry:
                                      "dp": None, "src": f"0x{cluster:04x}" if cluster is not None else ""}
             for dp, typ, val in dps:
                 d["raw_dps"][dp] = val
-                meta = DP_MAP.get(dp)
-                if meta:
-                    key, label, conv, unit = meta
-                    if conv == "div10" and isinstance(val, int):
-                        v = round(val / 10.0, 1)
-                    elif conv == "bool":
-                        v = bool(val)
-                    elif conv == "enum":
-                        v = MODE_NAMES.get(val, val) if dp == 2 else val
-                    elif conv == "sched":
-                        v = decode_schedule(val) if isinstance(val, str) else val
-                    else:
-                        v = val
-                    d["sensors"][key] = {"label": label, "value": v, "unit": unit, "dp": dp}
-                else:
-                    d["sensors"][f"dp_{dp}"] = {"label": f"DP {dp}", "value": val, "unit": "", "dp": dp}
+                key, entry = dp_sensor(dp, val)
+                d["sensors"][key] = entry
+
+    def _update_app(self, ieee, dstn, dps):
+        """v1.1.0: polecenie ustawienia DP z bramki do urzadzenia (adresat = dstn). Zapisuje
+        wartosc z oznaczeniem "z aplikacji"; raport urzadzenia nadpisze ja zwykla wartoscia."""
+        with self.lock:
+            d = self.devices.get(ieee)
+            if d is None:
+                d = {"ieee": fmt_ieee(ieee), "name": self._name(ieee), "short": f"0x{dstn:04x}",
+                     "first_seen": time.time(), "sensors": {}, "raw_dps": {},
+                     "lqi": None, "rssi": None, "msgs": 0}
+                self.devices[ieee] = d
+            d.setdefault("app_cmds", 0)
+            d["app_cmds"] += 1
+            d["last_app_cmd"] = time.time()
+            for dp, typ, val in dps:
+                key, entry = dp_sensor(dp, val)
+                entry["app"] = True
+                d["sensors"][key] = entry
+            self.app_cmds += 1
 
     def snapshot(self):
         with self.lock:
@@ -738,6 +913,12 @@ class Registry:
                 dd["last_seen_ago"] = round(time.time() - d.get("last_seen", d["first_seen"]), 1)
                 dd["type"] = self._classify(d)
                 dd["topic"] = f"{self.cfg['mqtt'].get('base_topic', 'engo')}/{topic_name(d['name'])}"
+                # v1.1.0: przez ktory router sniffer slyszy urzadzenie (ostatni skok)
+                k = d["ieee"].replace(":", "")
+                v = self.via.get(k)
+                if v:
+                    vd = self.devices.get(v)
+                    dd["via"] = vd["name"] if vd else default_name(v)
                 devs.append(dd)
             order = {"coordinator": 0, "thermostat": 1, "router": 2, "button": 3}
             devs.sort(key=lambda x: (order.get(x["type"], 9), x["name"]))
@@ -751,7 +932,9 @@ class Registry:
                 "base_topic": self.cfg["mqtt"].get("base_topic", "engo"),
                 "mqtt": bool(self.cfg["mqtt"].get("enabled")),
             }
-            return {"devices": devs, "health": health}
+            res = {"devices": devs, "health": health}
+        res["net"] = self.net_summary()          # v1.1.0 (poza blokada - net_summary bierze ja sam)
+        return res
 
 
 # ---------------------------------------------------------------------------
@@ -1020,6 +1203,13 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
  .st{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle}
  .st.ok{background:var(--ok)} .st.old{background:var(--warn)} .st.dead{background:var(--bad)}
  .badge{font-size:10px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut)}
+ /* v1.1.0: sekcja Sieć i oznaczenie wartosci z aplikacji */
+ details.net{margin:12px 16px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:6px 14px 8px}
+ .nt{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
+ .nt td,.nt th{text-align:left;padding:3px 6px;border-top:1px solid var(--line);vertical-align:top}
+ .nt th{color:var(--mut);font-weight:500}
+ .nt .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
+ .app{font-size:10px;color:var(--warn);margin-left:3px;cursor:help}
  /* v1.0.10: okno zmiany nazwy */
  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:20;padding-top:12vh}
  .dlg{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(460px,94vw);box-shadow:0 10px 40px rgba(0,0,0,.5)}
@@ -1040,11 +1230,13 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
  <span class="pill">PAN <b id="pan">–</b></span>
  <span class="pill">urządzeń <b id="cnt">0</b></span>
  <span class="pill">ramki <b id="fr">0</b> / odszyfr. <b id="dec">0</b></span>
+ <span class="pill" title="Adresy urządzeń widziane w ruchu sieci (nadawcy, adresaci, routery na trasie, sąsiedzi routerów) – także tych, których ramek sniffer nie słyszy">adresy w sieci <b id="adr">0</b> / bez IEEE <b id="adru">0</b></span>
  <input class="search" id="q" placeholder="szukaj urządzenia…" oninput="render()">
  <button class="btn" id="refresh" onclick="tick()">↻ Odśwież</button>
  <span class="pill" id="upd">—</span>
 </header>
 <div class="warn" id="warn"></div>
+<details class="net" id="netd" data-k="net" ontoggle="tog(this)"><summary>Sieć: adresy urządzeń widziane w ruchu <span class="cnt" id="netc">0</span></summary><div id="net"></div></details>
 <div class="grid" id="grid"></div>
 <div class="modal" id="rn" onclick="if(event.target===this)closeRn()"><div class="dlg">
  <h3>Zmień nazwę urządzenia <span id="rn_t" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:500"></span></h3>
@@ -1114,6 +1306,20 @@ let OPEN=new Set(); try{OPEN=new Set(JSON.parse(localStorage.getItem('engo_open'
 function tog(el){const k=el.dataset.k; if(el.open)OPEN.add(k); else OPEN.delete(k);
  try{localStorage.setItem('engo_open',JSON.stringify([...OPEN]));}catch(e){}}
 function op(k){return OPEN.has(k)?' open':'';}
+// v1.1.0: wartosc z polecenia aplikacji ENGO (urzadzenie jeszcze jej nie potwierdzilo)
+const APPM='<span class="app" title="Ustawione w aplikacji ENGO (polecenie bramki usłyszane przez sniffer); termostat jeszcze nie potwierdził">📱</span>';
+const HOWPL={'nadawca':'nadawca','adresat':'adresat','router (przekazuje)':'przekazuje ramki','router na trasie':'router na trasie','sasiad routera':'sąsiad routera','announce':'ogłoszenie urządzenia','addr_rsp':'odpowiedź adresowa','lqi_rsp':'tablica sąsiadów'};
+function renderNet(n){
+ if(!n)return; document.getElementById('adr').textContent=n.addresses; document.getElementById('adru').textContent=n.unresolved;
+ document.getElementById('netc').textContent=n.addresses+' / bez IEEE '+n.unresolved;
+ let h=`<div style="font-size:11.5px;color:var(--mut);margin-top:4px">Ramki usłyszane przez routery: <b>${n.router_forwarded}</b> · polecenia z aplikacji: <b>${n.app_cmds}</b> · ramki APS szyfrowane kluczem łącza (nie do odczytu): <b>${n.aps_sec_frames}</b></div>`;
+ h+='<table class="nt"><tr><th>Adres</th><th>Urządzenie</th><th>Jak widziany</th><th>Ostatnio</th></tr>';
+ for(const r of n.list){
+  const how=Object.entries(r.how).map(([k,v])=>`${HOWPL[k]||k} ×${v}`).join(', ');
+  h+=`<tr><td class="mono">${r.short}</td><td>${r.ieee?esc(r.name||'')+' <span class="mono" style="color:var(--mut)">'+r.ieee+'</span>':'<span style="color:var(--warn)">IEEE nieznany</span>'}</td><td>${esc(how)}</td><td>${r.ago}s temu</td></tr>`;
+ }
+ document.getElementById('net').innerHTML=h+'</table>';
+}
 const CHIPS=['state','running_state','mode','system_mode','eco_mode','child_lock','battery','humidity'];
 function render(){
  const q=(document.getElementById('q').value||'').toLowerCase();
@@ -1123,7 +1329,7 @@ function render(){
   const s=d.sensors||{};
   const temp=s.temperature, set=s.setpoint||s.setpoint_alt;
   let rows='', nrows=0, chips='';
-  const fv=x=> x.value===true?'wł.':x.value===false?'wył.':esc(x.value)+esc(x.unit||'');
+  const fv=x=> (x.value===true?'wł.':x.value===false?'wył.':esc(x.value)+esc(x.unit||''))+(x.app?APPM:'');
   for(const k of CHIPS){ if(s[k]) chips+=`<span class="chip${s[k].value===true||s[k].value==='grzeje'?' on':''}">${esc(s[k].label)}: <b>${fv(s[k])}</b></span>`; }
   for(const k in s){
    if(['temperature','setpoint','setpoint_alt'].includes(k))continue;
@@ -1136,11 +1342,12 @@ function render(){
   const model = (d.model||d.manufacturer)? ` · ${esc([d.manufacturer,d.model].filter(Boolean).join(' '))}`:'';
   const big = (temp||set)? `<div class="big">
      <div class="b"><div class="v">${temp?temp.value+'°':'—'}</div><div class="l">temp. bieżąca</div></div>
-     <div class="b"><div class="v">${set?set.value+'°':'—'}</div><div class="l">nastawa</div></div></div>`:'';
+     <div class="b"><div class="v">${set?set.value+'°':'—'}${set&&set.app?APPM:''}</div><div class="l">nastawa</div></div></div>`:'';
+  const via = d.via? ` · przez ${esc(d.via)}`:'';
   g.innerHTML+=`<div class="card">
     <div class="chead">
       <div class="ic">${ICON[d.type]||'❓'}</div>
-      <div style="flex:1;min-width:0">${nmHtml}<div class="mt">${d.ieee} · ${d.short}${model}</div><div class="mt" title="temat MQTT">${esc(d.topic||'')}</div></div>
+      <div style="flex:1;min-width:0">${nmHtml}<div class="mt">${d.ieee} · ${d.short}${model}${via}</div><div class="mt" title="temat MQTT">${esc(d.topic||'')}</div></div>
       <div class="sig"><div class="bars">${bars(d.lqi)}</div><div class="sigtxt">${d.lqi!=null?('LQI '+d.lqi):''}${d.rssi!=null?(' · '+d.rssi+'dBm'):''}</div></div>
     </div>
     ${big}
@@ -1168,9 +1375,11 @@ async function tick(){
    w.style.display='block';
    w.textContent='⚠ Od '+h.last_decrypt_ago+' s nic się nie odszyfrowało — bramka mogła zmienić klucz sieci. Złap jedno parowanie i podmień network_key w config.json.';
   } else w.style.display='none';
+  renderNet(DATA.net);
   if(EDIT===null) render();   // v1.0.8: nie przerywaj wpisywania nazwy
  }catch(e){console.error(e);}
 }
+if(OPEN.has('net'))document.getElementById('netd').open=true;
 tick(); setInterval(tick,3000);
 </script></body></html>"""
 
@@ -1398,6 +1607,14 @@ def status_loop(reg, every=60):
             ks = sorted(reg.kseq_seen.items(), key=lambda x: -x[1])[:4]
             smp = list(reg.samples)
             reg.samples.clear()
+        # v1.1.0: ile adresow urzadzen widac w ruchu (takze tych, ktorych sniffer nie slyszy)
+        net = reg.net_summary()
+        line += (f" | adresy w sieci {net['addresses']} (bez IEEE {net['unresolved']})"
+                 f" | przez routery {net['router_forwarded']}")
+        if net["app_cmds"]:
+            line += f" | polecenia z aplikacji {net['app_cmds']}"
+        if net["aps_sec_frames"]:
+            line += f" | APS szyfr. {net['aps_sec_frames']}"
         if pans:
             line += " | PAN: " + ", ".join(f"0x{p:04x}={n}" for p, n in pans)
         if ks:
@@ -1525,29 +1742,79 @@ def run(cfg, source):
         # jego IEEE z naglowka NWK, z ramki bez przekazywania (MAC src == NWK src) albo z pamieci.
         mac_src = info.get("mac_src")
         direct = (mac_src is None or mac_src == srcn)
-        ieee = info.get("nwk_ieee") or (hop_ieee if direct else reg.short2ieee.get(srcn))
+        # v1.1.0: kazdy adres z naglowkow - nadawca, adresat, ostatni skok, routery na trasie
+        reg.seen_addr(srcn, "nadawca")
+        reg.seen_addr(dstn, "adresat")
+        if not direct:
+            reg.seen_addr(mac_src, "router (przekazuje)")
+        for rl in info.get("relays") or []:
+            reg.seen_addr(rl, "router na trasie")
+        if info.get("nwk_dst_ieee") and dstn < 0xfff8:
+            reg.learn(dstn, info["nwk_dst_ieee"])
+        # v1.1.0: IEEE nadawcy. Kolejnosc: adres z naglowka NWK (pewny); przy ramce bez
+        # przekazywania adres z naglowka bezpieczenstwa (pewny - nadawca sam szyfrowal);
+        # dopiero potem zapamietane przypisanie (adres krotki moze sie zmienic po ponownym
+        # dolaczeniu, wiec nie moze wygrywac z adresem z biezacej ramki).
+        ieee = info.get("nwk_ieee") or (hop_ieee if direct else None) or reg.short2ieee.get(srcn)
         if ieee:
-            reg.learn(srcn, ieee)
+            reg.learn(srcn, ieee, via=None if direct else hop_ieee)
         else:
+            reg.unresolved_nwk[srcn] += 1
             ieee = "0000000000ff" + f"{srcn:04x}"   # tymczasowo: IEEE jeszcze nieznany
         if not direct:
             # router, ktory przekazal ramke - obecnosc i sila JEGO sygnalu
+            reg.router_forwarded += 1
             reg.update(hop_ieee, mac_src, [], lqi=lqi, rssi=rssi)
             reg.learn(mac_src, hop_ieee)
             lqi = rssi = None                     # sygnal nadawcy nieznany (nie slyszymy go)
         if info.get("nwk_cmd"):
             reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)   # polecenie NWK (np. stan laczy)
+            nc = parse_nwk_cmd(pt)
+            if nc and nc[0] == "link_status":
+                # router (zawsze nadaje sam, zasieg 1 skok) podaje swoich sasiadow
+                with reg.lock:
+                    reg.neighbors[ieee] = {a: dict(v, ts=time.time()) for a, v in nc[1].items()}
+                for a in nc[1]:
+                    reg.seen_addr(a, "sasiad routera")
+            elif nc and nc[0] == "route_record":
+                for a in nc[1]:
+                    reg.seen_addr(a, "router na trasie")
             continue
         ap = parse_aps(pt)
         if not ap:
+            if aps_secured(pt):
+                reg.aps_sec_frames += 1
             reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)
             continue
         cluster, src_ep, zcl, profile = ap
         # Auto-wykrywanie: rejestrujemy KAZDE urzadzenie widziane w sieci bramki,
         # klaster Tuya (0xEF00) -> DP, standardowe klastry ZCL -> atrybuty.
         dps, items = [], []
-        if profile == 0x0000:                     # ZDO (zarzadzanie siecia) - tylko obecnosc
+        if profile == 0x0000:                     # ZDO (zarzadzanie siecia)
+            # v1.1.0: Device Announce / odpowiedzi adresowe / tablica sasiadow -> adres <-> IEEE
+            for zs, zi, how in parse_zdo(cluster, zcl):
+                reg.learn(zs, zi)
+                reg.seen_addr(zs, how)
             reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi)
+            continue
+        if cluster == 0xEF00 and srcn == 0x0000 and dstn < 0xfff8:
+            # v1.1.0: polecenie bramki do urzadzenia (np. nastawa zmieniona w aplikacji ENGO).
+            # Koordynatora sniffer slyszy dobrze - wartosc trafia na kafelek ADRESATA,
+            # nawet gdy odpowiedz urzadzenia przepadnie.
+            sets = parse_tuya_dps(zcl, cmds=(0x00,)) or []
+            reg.update(ieee, srcn, [], lqi=lqi, rssi=rssi, cluster=cluster, zcl=zcl)
+            if sets:
+                tgt = reg.short2ieee.get(dstn) or ("0000000000ff" + f"{dstn:04x}")
+                reg.update(tgt, dstn, sets, app=True)
+                print(f"[aplikacja] polecenie do 0x{dstn:04x}: "
+                      + ", ".join(f"DP{dp}={v}" for dp, _, v in sets), file=sys.stderr)
+                if not tgt.startswith("0000000000ff"):
+                    with reg.lock:
+                        dev = json.loads(json.dumps(reg.devices[tgt]))
+                    try:
+                        mqtt.publish_device(dev)
+                    except Exception as e:
+                        print("[mqtt] blad:", e, file=sys.stderr)
             continue
         if cluster == 0xEF00:
             dps = parse_tuya_dps(zcl) or []
