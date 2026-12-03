@@ -30,6 +30,7 @@ Autor: przygotowane dla Tadeusza. Licencja: do wlasnego uzytku.
 import argparse
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -84,8 +85,12 @@ DEFAULT_CONFIG = {
     # Mapa: adres IEEE urzadzenia -> przyjazna nazwa (pokoj).
     # PUSTE celowo: aplikacja sama wykrywa urzadzenia z ruchu w sieci.
     # Dopisz wpis tylko gdy chcesz nadac nazwe, np. "a4:9e:69:ff:fe:49:0d:6c": "Salon".
-    "devices": {}
+    "devices": {},
+    # v1.0.11: po ilu minutach bez ramki urzadzenie jest "offline" (engo/<nazwa>/availability);
+    # 0 = bez dostepnosci (encje zawsze dostepne)
+    "availability_timeout": 60
 }
+APP_VERSION = "1.0.11"
 
 
 def load_config(path):
@@ -621,6 +626,8 @@ class Registry:
             if d is None:
                 return None, None, "nie znam urzadzenia " + ieee_fmt
             new = name or self.cfg["devices"].get(ieee_fmt) or default_name(ieee)
+            if topic_name(new).split("/")[0] == "bridge" or topic_name(new).endswith("/availability"):
+                return None, None, "nazwa „bridge” i …/availability są zarezerwowane (tematy mostka)"
             for k, o in self.devices.items():
                 if k != ieee and topic_name(o.get("name")) == topic_name(new):
                     return None, None, f"nazwa „{new}” jest juz uzywana przez {o['ieee']}"
@@ -755,6 +762,11 @@ class MqttBridge:
         self.cfg = cfg["mqtt"]
         self.enabled = self.cfg.get("enabled")
         self.client = None
+        # v1.0.11: dostepnosc jak w zigbee2mqtt (engo/bridge/state + engo/<nazwa>/availability)
+        self.avail_on = int(cfg.get("availability_timeout") or 0) > 0
+        self._avail = {}             # ieee -> (temat availability, "online"/"offline")
+        self._bridge_last = {}       # temat bridge/* -> ostatnio wyslana tresc
+        self.connected = False
         self._announced = set()
         self._cfg_topics = set()     # v1.0.10: tematy discovery engo_* zastane na brokerze
         self._legacy_done = set()    # v1.0.10: wyczyszczone tematy stanu z wersji < 1.0.10
@@ -778,13 +790,29 @@ class MqttBridge:
             ok = (rc == 0) if isinstance(rc, int) else not getattr(rc, "is_failure", False)
             print(f"[mqtt] polaczenie z {self.cfg['host']}:{self.cfg.get('port', 1883)}: "
                   f"{'OK' if ok else 'BLAD ' + str(rc)}", file=sys.stderr)
+            self.connected = ok
             if ok:
                 self._announced.clear()   # po ponownym polaczeniu wyslij discovery jeszcze raz
+                self._avail.clear()
+                self._bridge_last.clear()
+                # v1.0.11: most dziala (przy zerwaniu polaczenia broker wysle "offline" - LWT)
+                client.publish(f"{base}/bridge/state", '{"state":"online"}', retain=True)
                 # v1.0.10: poznaj wszystkie konfiguracje encji engo_* (takze stare/bledne),
                 # zeby "Aktualizuj ID encji" mogl je usunac
                 client.subscribe(f"{self.cfg['discovery_prefix']}/+/+/config")
+                # v1.0.11: tematy pod engo/ - sprzatanie starych engo/<aa_bb_..>/state
+                client.subscribe(f"{base}/+/state")
+
+        def _on_disconnect(client, *a):
+            self.connected = False
+
+        base = self.cfg.get("base_topic", "engo")
+        legacy = re.compile(r"^" + re.escape(base) + r"/([0-9a-f]{2}_){7}[0-9a-f]{2}/state$")
 
         def _on_message(client, userdata, msg):
+            if msg.payload and legacy.match(msg.topic):
+                client.publish(msg.topic, b"", retain=True)   # temat z wersji < 1.0.10
+                return
             parts = msg.topic.split("/")
             if len(parts) >= 3 and parts[-2].startswith("engo_"):
                 with self._lock:
@@ -793,7 +821,9 @@ class MqttBridge:
                     else:
                         self._cfg_topics.discard(msg.topic)
         self.client.on_connect = _on_connect
+        self.client.on_disconnect = _on_disconnect
         self.client.on_message = _on_message
+        self.client.will_set(f"{base}/bridge/state", '{"state":"offline"}', retain=True)
         if self.cfg.get("username"):
             self.client.username_pw_set(self.cfg["username"], self.cfg.get("password", ""))
         self.client.connect_async(self.cfg["host"], int(self.cfg.get("port", 1883)), 60)
@@ -824,6 +854,7 @@ class MqttBridge:
         for key, s in dev.get("sensors", {}).items():
             comp = "binary_sensor" if isinstance(s["value"], bool) else "sensor"
             topics.add(f"{disc}/{comp}/engo_{node}_{key}/config")
+        topics.add(f"{disc}/sensor/engo_{node}_linkquality/config")
         for t in sorted(topics):
             self.client.publish(t, b"", retain=True)
         self.forget(dev)
@@ -841,8 +872,16 @@ class MqttBridge:
         if node not in self._legacy_done:
             self._legacy_done.add(node)
             self.clear_topic(f"{base}/{node}/state")   # temat z wersji < 1.0.10
+        # v1.0.11: jak w zigbee2mqtt - sila sygnalu w stanie i encja diagnostyczna "linkquality"
+        sensors = dict(dev["sensors"])
+        if dev.get("lqi") is not None:
+            sensors["linkquality"] = {"label": "Jakość łącza", "value": dev["lqi"], "unit": "lqi"}
+        avail = [{"topic": f"{base}/bridge/state", "value_template": "{{ value_json.state }}"}]
+        if self.avail_on:
+            avail.append({"topic": f"{state_topic}/availability",
+                          "value_template": "{{ value_json.state }}"})
         # discovery raz na sensor
-        for key, s in dev["sensors"].items():
+        for key, s in sensors.items():
             uid = f"engo_{node}_{key}"
             if uid not in self._announced:
                 comp = "binary_sensor" if isinstance(s["value"], bool) else "sensor"
@@ -860,8 +899,15 @@ class MqttBridge:
                         "name": dev["name"],
                         "manufacturer": dev.get("manufacturer") or "ENGO/Tuya",
                         "model": dev.get("model") or "ZigBee TS0601",
+                        "sw_version": f"ENGO ZigBee Bridge {APP_VERSION}",
                     },
+                    "availability": avail,
+                    "availability_mode": "all",
                 }
+                if key == "linkquality":
+                    conf.update({"unit_of_measurement": "lqi", "state_class": "measurement",
+                                 "entity_category": "diagnostic", "enabled_by_default": False,
+                                 "icon": "mdi:signal"})
                 if comp == "binary_sensor":
                     conf["payload_on"] = "True"
                     conf["payload_off"] = "False"
@@ -874,8 +920,48 @@ class MqttBridge:
                 self.client.publish(f"{disc}/{comp}/{uid}/config",
                                     json.dumps(conf), retain=True)
                 self._announced.add(uid)
-        payload = {k: s["value"] for k, s in dev["sensors"].items()}
-        self.client.publish(state_topic, json.dumps(payload), retain=True)
+        payload = {k: s["value"] for k, s in sensors.items()}
+        self.client.publish(state_topic, json.dumps(payload, ensure_ascii=False), retain=True)
+
+    def publish_availability(self, dev, online):
+        """v1.0.11: engo/<nazwa>/availability = {"state":"online"|"offline"} (retained),
+        wysylane tylko przy zmianie; po zmianie nazwy stary temat czyszczony."""
+        if not self.enabled or not self.client or not self.avail_on or not self.connected:
+            return
+        ieee = dev["ieee"]
+        topic = f"{self.cfg['base_topic']}/{topic_name(dev['name'])}/availability"
+        st = "online" if online else "offline"
+        old = self._avail.get(ieee)
+        if old == (topic, st):
+            return
+        if old and old[0] != topic:
+            self.clear_topic(old[0])
+        self.client.publish(topic, json.dumps({"state": st}), retain=True)
+        self._avail[ieee] = (topic, st)
+
+    def publish_bridge(self, snap, cfg):
+        """v1.0.11: engo/bridge/info i engo/bridge/devices (jak w zigbee2mqtt), tylko przy zmianie."""
+        if not self.enabled or not self.client or not self.connected:
+            return
+        base = self.cfg["base_topic"]
+        h = snap["health"]
+        info = {"version": APP_VERSION, "channel": h["channel"], "pan_id": h["pan_id"],
+                "mode": "pasywny podsluch (sniffer CC2531)",
+                "config": {"availability_timeout": int(cfg.get("availability_timeout") or 0),
+                           "base_topic": base}}
+        devs = [{"ieee_address": "0x" + d["ieee"].replace(":", ""), "friendly_name": d["name"],
+                 "network_address": int(d["short"], 16), "type": d.get("type"),
+                 "manufacturer": d.get("manufacturer"), "model": d.get("model"),
+                 "last_seen": int(d.get("last_seen") or 0)}
+                for d in snap["devices"]]
+        for sub, obj in (("info", info), ("devices", devs)):
+            js = json.dumps(obj, ensure_ascii=False)
+            # last_seen zmienia sie ciagle - porownuj tresc bez niego
+            cmp = json.dumps([{k: v for k, v in x.items() if k != "last_seen"} for x in obj]) \
+                if sub == "devices" else js
+            if self._bridge_last.get(sub) != cmp:
+                self.client.publish(f"{base}/bridge/{sub}", js, retain=True)
+                self._bridge_last[sub] = cmp
 
 
 # ---------------------------------------------------------------------------
@@ -1358,6 +1444,7 @@ def run(cfg, source):
             try:
                 if old_name and topic_name(old_name) != topic_name(dev["name"]):
                     mqtt.clear_topic(f"{base}/{topic_name(old_name)}")
+                    mqtt.clear_topic(f"{base}/{topic_name(old_name)}/availability")
                 if update_ha:
                     n = mqtt.remove_entities(dev)
                     print(f"[mqtt] usunieto {n} encji urzadzenia {dev['ieee']} - tworze od nowa",
@@ -1365,6 +1452,7 @@ def run(cfg, source):
                     time.sleep(3)          # HA musi najpierw usunac stare encje
                 else:
                     mqtt.forget(dev)
+                mqtt_status()              # v1.0.11: availability pod nowym tematem od razu
                 if dev.get("sensors"):
                     with reg.lock:
                         cur = json.loads(json.dumps(
@@ -1374,10 +1462,26 @@ def run(cfg, source):
                 print("[mqtt] blad:", e, file=sys.stderr)
         threading.Thread(target=work, daemon=True).start()
 
+    timeout_s = int(cfg.get("availability_timeout") or 0) * 60
+
+    def mqtt_status():
+        """v1.0.11: dostepnosc urzadzen + engo/bridge/info|devices (co 30 s, wysylka tylko zmian)."""
+        snap = reg.snapshot()
+        for d in snap["devices"]:
+            mqtt.publish_availability(d, d["last_seen_ago"] < timeout_s)
+        mqtt.publish_bridge(snap, cfg)
+
     def saver():
+        n = 0
         while True:
-            time.sleep(60)
-            reg.save_devices()
+            try:
+                mqtt_status()
+            except Exception as e:
+                print("[mqtt] blad:", e, file=sys.stderr)
+            time.sleep(30)
+            n += 1
+            if n % 2 == 0:
+                reg.save_devices()
     threading.Thread(target=saver, daemon=True).start()
 
     srv = ThreadingHTTPServer((cfg["web_host"], int(cfg["web_port"])), make_handler(reg, on_rename))
@@ -1476,7 +1580,7 @@ def main():
     elif args.psd:
         run(cfg, frames_from_psd(args.psd))
     else:
-        print("[start] ENGO ZigBee Bridge 1.0.10", file=sys.stderr)
+        print(f"[start] ENGO ZigBee Bridge {APP_VERSION}", file=sys.stderr)
         usb_check()
         run(cfg, frames_from_whsniff(cfg))
 

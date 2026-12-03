@@ -8,6 +8,7 @@ CFG=/tmp/config.json
 CHANNEL=$(bashio::config 'channel')
 NETKEY=$(bashio::config 'network_key')
 PANID=$(bashio::config 'pan_id')
+AVAIL=$(bashio::config 'availability_timeout' 60)
 
 # Klucz sieci: tylko z zakladki Konfiguracja (32 znaki hex, spacje dozwolone)
 NETKEY=$(echo "$NETKEY" | tr -d ' :')
@@ -48,6 +49,7 @@ jq -n \
   --argjson mp "$MQTT_PORT" \
   --arg mu "$MQTT_USER" \
   --arg mpw "$MQTT_PASS" \
+  --argjson avail "${AVAIL:-60}" \
   '{
      channel: $channel,
      network_key: $key,
@@ -60,7 +62,8 @@ jq -n \
        host: $mh, port: $mp, username: $mu, password: $mpw,
        base_topic: "engo", discovery_prefix: "homeassistant"
      },
-     devices: $devices
+     devices: $devices,
+     availability_timeout: $avail
    }' > "$CFG"
 
 bashio::log.info "Kanal ZigBee: ${CHANNEL} | PAN: ${PANID}"

@@ -56,6 +56,17 @@ Ramki sprawdzane są sumą MIC – dane odszyfrowane złym kluczem są odrzucane
 
 Po zmianie konfiguracji kliknij **Zapisz** i **Restart** dodatku.
 
+## Tematy MQTT (od 1.0.11, jak w zigbee2mqtt)
+- `engo/bridge/state` – `{"state":"online"}` / `"offline"` (most działa / zatrzymany – LWT),
+- `engo/bridge/info` – wersja, kanał, PAN, ustawienia; `engo/bridge/devices` – lista urządzeń
+  (`ieee_address`, `friendly_name`, `network_address`, typ, model),
+- `engo/<nazwa>` – stan urządzenia (JSON, z `linkquality`),
+- `engo/<nazwa>/availability` – `{"state":"online"}` / `"offline"`: offline, gdy przez
+  **availability_timeout** minut (domyślnie 60, 0 = wyłączone) sniffer nic od urządzenia nie usłyszał.
+  Encje w HA są wtedy „niedostępne”.
+
+Nazwę możesz nadać jak w zigbee2mqtt, np. `Łazienka_(0xa49e69fffe490ffb)`. Nazwa `bridge` jest zarezerwowana.
+
 ## Czujniki w Home Assistant
 Przy `mqtt_enabled: true` każdy termostat pojawi się jako **urządzenie** z czujnikami:
 temperatura bieżąca (°C), nastawa, tryb, włącznik oraz pozostałe punkty danych (DP).
