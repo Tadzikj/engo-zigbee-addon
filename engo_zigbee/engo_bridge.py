@@ -90,7 +90,7 @@ DEFAULT_CONFIG = {
     # 0 = bez dostepnosci (encje zawsze dostepne)
     "availability_timeout": 60
 }
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 
 def load_config(path):
@@ -572,6 +572,11 @@ def fmt_ieee(hexstr):
 # ---------------------------------------------------------------------------
 # v1.0.10: jedna nazwa wszedzie (jak zigbee2mqtt): kafelek = temat MQTT = urzadzenie w HA
 # ---------------------------------------------------------------------------
+def is_tmp(ieee):
+    """v1.1.1: urzadzenie tymczasowe - pelny adres IEEE jeszcze nieznany (0000000000ff + adres krotki)."""
+    return (ieee or "").replace(":", "").lower().startswith("0000000000ff")
+
+
 def default_name(ieee):
     """Nazwa domyslna = adres IEEE w zapisie zigbee2mqtt, np. 0xa49e69fffe490ffb."""
     return "0x" + ieee.replace(":", "").lower()
@@ -627,6 +632,8 @@ class Registry:
         self.aps_sec_frames = 0         # ramki APS szyfrowane kluczem laczy (nie do odczytu)
         self.router_forwarded = 0       # ramki uslyszane od routera przekazujacego (nie od nadawcy)
         self.app_cmds = 0               # polecenia Tuya z koordynatora (zmiany z aplikacji ENGO)
+        # v1.1.1: urzadzenia tymczasowe polaczone z prawdziwymi -> do sprzatniecia w MQTT/HA
+        self.merged = []                # (ieee tymczasowy, ieee prawdziwy, nazwa tymczasowego)
         try:
             with open(self.names_file, "r", encoding="utf-8") as f:
                 self.names = json.load(f) or {}
@@ -638,6 +645,21 @@ class Registry:
         # v1.0.10: urzadzenia i ostatnie odczyty w /data - restart dodatku ich nie kasuje
         self.devices_file = os.path.join(os.path.dirname(self.names_file) or ".", "devices.json")
         self.load_devices()
+        # v1.1.1: urzadzenia tymczasowe (zapisane albo nazwane na pulpicie), ktorych adres krotki
+        # jest juz przypisany do pelnego IEEE -> polacz teraz (i posprzataj ich slady w HA)
+        tmps = {k for k in self.devices if is_tmp(k)}
+        tmps |= {k.replace(":", "") for k in self.names if is_tmp(k)}
+        for t in tmps:
+            real = self.short2ieee.get(int(t[-4:], 16))
+            if real:
+                self.learn(int(t[-4:], 16), real)
+
+    def _save_names(self):
+        try:
+            with open(self.names_file, "w", encoding="utf-8") as f:
+                json.dump(self.names, f, ensure_ascii=False, indent=1)
+        except Exception as e:
+            print(f"[nazwy] nie moge zapisac {self.names_file}: {e}", file=sys.stderr)
 
     def _name(self, ieee):
         return self.name_for(ieee) or default_name(ieee)
@@ -722,6 +744,19 @@ class Registry:
             self.unresolved_nwk.pop(short, None)
             tmp = "0000000000ff" + f"{short:04x}"
             t = self.devices.pop(tmp, None)
+            # v1.1.1: nazwa nadana urzadzeniu tymczasowemu przechodzi na prawdziwe (gdy to nie ma
+            # wlasnej); adres tymczasowy w nazwie zamieniany na prawdziwy. Slady tymczasowego
+            # w MQTT/HA (temat stanu, dostepnosc, encje) - do usuniecia (kolejka `merged`).
+            nm = self.names.pop(fmt_ieee(tmp), None)
+            if t or nm:
+                self.merged.append((tmp, ieee, nm or (t or {}).get("name") or default_name(tmp)))
+            if nm:
+                rf = fmt_ieee(ieee)
+                if rf not in self.names and not self.cfg["devices"].get(rf):
+                    self.names[rf] = nm.replace(default_name(tmp), default_name(ieee))
+                self._save_names()
+                if ieee in self.devices:
+                    self.devices[ieee]["name"] = self._name(ieee)
             if t:
                 d = self.devices.get(ieee)
                 if d is None:
@@ -950,6 +985,7 @@ class MqttBridge:
         self._avail = {}             # ieee -> (temat availability, "online"/"offline")
         self._bridge_last = {}       # temat bridge/* -> ostatnio wyslana tresc
         self.connected = False
+        self.orphans_removed = 0     # v1.1.1: usuniete encje urzadzen tymczasowych
         self._announced = set()
         self._cfg_topics = set()     # v1.0.10: tematy discovery engo_* zastane na brokerze
         self._legacy_done = set()    # v1.0.10: wyczyszczone tematy stanu z wersji < 1.0.10
@@ -997,6 +1033,11 @@ class MqttBridge:
                 client.publish(msg.topic, b"", retain=True)   # temat z wersji < 1.0.10
                 return
             parts = msg.topic.split("/")
+            if msg.payload and len(parts) >= 3 and parts[-2].startswith("engo_00_00_00_00_00_ff_"):
+                # v1.1.1: encja urzadzenia tymczasowego (z wersji < 1.1.1) - sierota w HA, usun
+                client.publish(msg.topic, b"", retain=True)
+                self.orphans_removed += 1
+                return
             if len(parts) >= 3 and parts[-2].startswith("engo_"):
                 with self._lock:
                     if msg.payload:
@@ -1043,8 +1084,25 @@ class MqttBridge:
         self.forget(dev)
         return len(topics)
 
+    def drop_device(self, tmp_ieee, name):
+        """v1.1.1: sprzata po urzadzeniu tymczasowym polaczonym z prawdziwym: encje w HA
+        (pusta konfiguracja), temat stanu engo/<nazwa> i dostepnosci."""
+        if not self.enabled or not self.client:
+            return 0
+        dev = {"ieee": fmt_ieee(tmp_ieee), "sensors": {}}
+        n = self.remove_entities(dev)
+        base = self.cfg["base_topic"]
+        self.clear_topic(f"{base}/{topic_name(name)}")
+        self.clear_topic(f"{base}/{topic_name(name)}/availability")
+        self._avail.pop(fmt_ieee(tmp_ieee), None)
+        return n
+
     def publish_device(self, dev):
         if not self.enabled or not self.client:
+            return
+        if is_tmp(dev["ieee"]):
+            # v1.1.1: urzadzenie bez pelnego adresu IEEE nie trafia do HA (jak w zigbee2mqtt) -
+            # adres krotki moze sie zmienic; widac je tylko na pulpicie dodatku
             return
         base = self.cfg["base_topic"]
         disc = self.cfg["discovery_prefix"]
@@ -1111,6 +1169,8 @@ class MqttBridge:
         wysylane tylko przy zmianie; po zmianie nazwy stary temat czyszczony."""
         if not self.enabled or not self.client or not self.avail_on or not self.connected:
             return
+        if is_tmp(dev["ieee"]):          # v1.1.1: tymczasowe nie trafiaja do HA
+            return
         ieee = dev["ieee"]
         topic = f"{self.cfg['base_topic']}/{topic_name(dev['name'])}/availability"
         st = "online" if online else "offline"
@@ -1136,7 +1196,7 @@ class MqttBridge:
                  "network_address": int(d["short"], 16), "type": d.get("type"),
                  "manufacturer": d.get("manufacturer"), "model": d.get("model"),
                  "last_seen": int(d.get("last_seen") or 0)}
-                for d in snap["devices"]]
+                for d in snap["devices"] if not is_tmp(d["ieee"])]
         for sub, obj in (("info", info), ("devices", devs)):
             js = json.dumps(obj, ensure_ascii=False)
             # last_seen zmienia sie ciagle - porownuj tresc bez niego
@@ -1684,6 +1744,22 @@ def run(cfg, source):
 
     def mqtt_status():
         """v1.0.11: dostepnosc urzadzen + engo/bridge/info|devices (co 30 s, wysylka tylko zmian)."""
+        # v1.1.1: sprzatanie po urzadzeniach tymczasowych polaczonych z prawdziwymi
+        if not mqtt.enabled:
+            with reg.lock:
+                reg.merged.clear()
+        elif mqtt.connected:
+            with reg.lock:
+                q = list(reg.merged)
+                reg.merged.clear()
+            for tmp, real, name in q:
+                mqtt.drop_device(tmp, name)
+                print(f"[mqtt] urzadzenie tymczasowe {default_name(tmp)} ({name}) = "
+                      f"{default_name(real)} - usuniete z HA i MQTT", file=sys.stderr)
+        if mqtt.orphans_removed:
+            print(f"[mqtt] usunieto {mqtt.orphans_removed} encji urzadzen tymczasowych "
+                  f"(z wersji < 1.1.1)", file=sys.stderr)
+            mqtt.orphans_removed = 0
         snap = reg.snapshot()
         now = time.time()
         for d in snap["devices"]:
