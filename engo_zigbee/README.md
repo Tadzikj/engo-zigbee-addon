@@ -52,6 +52,16 @@ restart dodatku ich nie kasuje.
 - Dziennik `[stan]`: adresy w sieci, ramki przez routery, polecenia z aplikacji, ramki APS
   szyfrowane kluczem łącza (tych nie da się odczytać kluczem sieci).
 
+## Listwa ENGO ECB62-ZB (od 1.1.2)
+Raporty listwy (klaster Tuya 0xEF00) dekodowane wg mapy DP z zigbee2mqtt
+(`zigbee-herdsman-converters`, `src/devices/engo.ts`): DP 1–6 grzanie stref bezprzewodowych,
+101 pompa, 102 kocioł, 103/104 strefy przewodowe A/B, 105–110 połączenie regulatora strefy 1–6,
+111–118 nazwy stref, 119 opóźnienie wyłączenia pompy, 120 napięcie (÷10).
+Listwę rozpoznaje producent `_TZE200_oahqgdig` / `_TZE200_zaabefnt` (gdy sniffer usłyszy klaster
+Basic) albo układ DP (strefy 5/6 i 105–110 jako bool, nazwy stref jako tekst). Kafelek 🎛️,
+w HA czujniki binarne „grzanie” (klasa heat) i „regulator połączony” (connectivity).
+Stany pojawią się dopiero, gdy sniffer usłyszy raport listwy.
+
 ## Urządzenia tymczasowe (od 1.1.1)
 Gdy pełny adres IEEE nadawcy nie jest jeszcze znany, kafelek ma adres tymczasowy
 `0x0000000000ff<adres krótki>`. Takie urządzenie **nie jest wysyłane do HA/MQTT**. Gdy adres

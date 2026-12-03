@@ -1,7 +1,7 @@
-name: ENGO ZigBee Bridge
-version: "1.1.1"
+﻿name: ENGO ZigBee Bridge
+version: "1.1.2"
 slug: engo_zigbee
-description: Pasywny podsłuch termostatów ENGO/Tuya ZigBee przez sniffer CC2531 (bez chmury, bez ruszania bramki)
+description: Pasywny podsĹ‚uch termostatĂłw ENGO/Tuya ZigBee przez sniffer CC2531 (bez chmury, bez ruszania bramki)
 url: "https://local"
 arch:
   - aarch64

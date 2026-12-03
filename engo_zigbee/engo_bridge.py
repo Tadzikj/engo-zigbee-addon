@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 ENGO / Tuya ZigBee -> Home Assistant bridge (pasywny podsłuch)
@@ -90,7 +90,7 @@ DEFAULT_CONFIG = {
     # 0 = bez dostepnosci (encje zawsze dostepne)
     "availability_timeout": 60
 }
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 
 def load_config(path):
@@ -546,8 +546,61 @@ DP_MAP = {
 MODE_NAMES = {0: "reczny", 1: "auto/program", 2: "program", 3: "eco"}
 
 
-def dp_sensor(dp, val):
-    """DP Tuya -> (klucz, {label, value, unit, dp}) wg DP_MAP (v1.1.0: wydzielone z update)."""
+# ---------------------------------------------------------------------------
+# v1.1.2: listwa ENGO ECB62-ZB (CONTROL BOX) - mapa DP wg zigbee-herdsman-converters
+# (src/devices/engo.ts, fingerprint TS0601 _TZE200_oahqgdig / _TZE200_zaabefnt)
+# ---------------------------------------------------------------------------
+ECB62_MFR = ("_TZE200_oahqgdig", "_TZE200_zaabefnt")
+ECB62_MAP = {
+    **{n: (f"zone_{n}", f"Strefa {n} – grzanie", "bool", "") for n in range(1, 7)},
+    101: ("pump_state",   "Pompa",                      "bool", ""),
+    102: ("boiler_state", "Kocioł",                     "bool", ""),
+    103: ("zone_a",       "Strefa A (przewod.) – grzanie", "bool", ""),
+    104: ("zone_b",       "Strefa B (przewod.) – grzanie", "bool", ""),
+    **{104 + n: (f"zone_{n}_linked", f"Strefa {n} – regulator połączony", "bool", "") for n in range(1, 7)},
+    111: ("zone_a_name",  "Nazwa strefy A",             "text", ""),
+    112: ("zone_b_name",  "Nazwa strefy B",             "text", ""),
+    **{112 + n: (f"zone_{n}_name", f"Nazwa strefy {n}", "text", "") for n in range(1, 7)},
+    119: ("pump_delay",   "Opóźnienie wył. pompy",      "pdelay", ""),
+    120: ("voltage",      "Napięcie zasilania",         "div10", "V"),
+}
+PUMP_DELAY = {0: "wył.", 1: "3 min", 2: "5 min", 3: "15 min"}
+
+
+def ecb62_signature(dps):
+    """v1.1.2: czy rekordy DP pochodza z listwy ECB62-ZB (bez znajomosci producenta).
+    Listwa: strefy 5/6 i stan regulatorow 105-110 jako bool (typ 0x01), nazwy stref 111-118
+    jako tekst (typ 0x03); termostaty ENGO wysylaja 105-110 jako wartosc/raw, a 5/6 nie maja."""
+    for dp, typ, val in dps:
+        if typ == 0x01 and (dp in (5, 6) or 105 <= dp <= 110):
+            return True
+        if typ == 0x03 and 111 <= dp <= 118:
+            return True
+    return False
+
+
+def dp_sensor(dp, val, kind=None):
+    """DP Tuya -> (klucz, {label, value, unit, dp}) wg DP_MAP (v1.1.0: wydzielone z update).
+    v1.1.2: kind='ecb62' - mapa listwy ECB62-ZB."""
+    if kind == "ecb62":
+        meta = ECB62_MAP.get(dp)
+        if not meta:
+            return f"dp_{dp}", {"label": f"DP {dp}", "value": val, "unit": "", "dp": dp}
+        key, label, conv, unit = meta
+        if conv == "bool":
+            v = bool(val) if isinstance(val, int) else val
+        elif conv == "text":
+            try:
+                v = bytes.fromhex(val).decode("utf-8", "replace").rstrip("\x00") if isinstance(val, str) else val
+            except ValueError:
+                v = val
+        elif conv == "pdelay":
+            v = PUMP_DELAY.get(val, val)
+        elif conv == "div10" and isinstance(val, int):
+            v = round(val / 10.0, 1)
+        else:
+            v = val
+        return key, {"label": label, "value": v, "unit": unit, "dp": dp}
     meta = DP_MAP.get(dp)
     if not meta:
         return f"dp_{dp}", {"label": f"DP {dp}", "value": val, "unit": "", "dp": dp}
@@ -850,6 +903,8 @@ class Registry:
         """Zwraca typ urzadzenia na podstawie adresu i DP: thermostat/coordinator/button/router."""
         if d["short"] == "0x0000":
             return "coordinator"
+        if d.get("kind") == "ecb62":          # v1.1.2
+            return "controlbox"
         s = d.get("sensors", {})
         if "temperature" in s or "setpoint" in s or "setpoint_alt" in s:
             return "thermostat"
@@ -912,9 +967,21 @@ class Registry:
                     key, label = "temp_sensor", "Temp. czujnika"
                 d["sensors"][key] = {"label": label, "value": v, "unit": unit,
                                      "dp": None, "src": f"0x{cluster:04x}" if cluster is not None else ""}
+            # v1.1.2: rozpoznanie listwy ECB62-ZB (producent z klastra Basic albo uklad DP)
+            if not d.get("kind") and (d.get("manufacturer") in ECB62_MFR or (
+                    dps and ecb62_signature(dps)
+                    and not ({16, 24} & {int(k) for k in d["raw_dps"]}))):
+                d["kind"] = "ecb62"
+                if not d.get("model") or d.get("model") == "TS0601":
+                    d["model"] = "ECB62-ZB"
+                # odczyty zapisane wczesniej wg mapy termostatu - przelicz wg mapy listwy
+                d["sensors"] = {k: s for k, s in d["sensors"].items() if s.get("dp") is None}
+                for k, val in d["raw_dps"].items():
+                    key, entry = dp_sensor(int(k), val, "ecb62")
+                    d["sensors"][key] = entry
             for dp, typ, val in dps:
                 d["raw_dps"][dp] = val
-                key, entry = dp_sensor(dp, val)
+                key, entry = dp_sensor(dp, val, d.get("kind"))
                 d["sensors"][key] = entry
 
     def _update_app(self, ieee, dstn, dps):
@@ -931,7 +998,7 @@ class Registry:
             d["app_cmds"] += 1
             d["last_app_cmd"] = time.time()
             for dp, typ, val in dps:
-                key, entry = dp_sensor(dp, val)
+                key, entry = dp_sensor(dp, val, d.get("kind"))
                 entry["app"] = True
                 d["sensors"][key] = entry
             self.app_cmds += 1
@@ -955,7 +1022,7 @@ class Registry:
                     vd = self.devices.get(v)
                     dd["via"] = vd["name"] if vd else default_name(v)
                 devs.append(dd)
-            order = {"coordinator": 0, "thermostat": 1, "router": 2, "button": 3}
+            order = {"coordinator": 0, "controlbox": 1, "thermostat": 2, "router": 3, "button": 4}
             devs.sort(key=lambda x: (order.get(x["type"], 9), x["name"]))
             health = {
                 "frames_total": self.frames_total,
@@ -1152,6 +1219,16 @@ class MqttBridge:
                 if comp == "binary_sensor":
                     conf["payload_on"] = "True"
                     conf["payload_off"] = "False"
+                    # v1.1.2: listwa ECB62-ZB - grzanie stref / pompa / kociol, polaczenie regulatora
+                    if dev.get("kind") == "ecb62":
+                        if key.endswith("_linked"):
+                            conf["device_class"] = "connectivity"
+                        elif key.startswith("zone_") or key in ("pump_state", "boiler_state"):
+                            conf["device_class"] = "heat"
+                if s.get("unit") == "V":
+                    conf["device_class"] = "voltage"
+                    conf["unit_of_measurement"] = "V"
+                    conf["state_class"] = "measurement"
                 if key == "temperature":
                     conf["device_class"] = "temperature"
                     conf["unit_of_measurement"] = "°C"
@@ -1314,8 +1391,8 @@ DASHBOARD_HTML = """<!doctype html><html lang="pl"><head><meta charset="utf-8">
   <button class="btn" onclick="saveName()">Zapisz</button></div>
 </div></div>
 <script>
-const ICON={coordinator:'🛜',thermostat:'🌡️',router:'📶',button:'🔘'};
-const TYPEPL={coordinator:'koordynator',thermostat:'termostat',router:'router/listwa',button:'przycisk'};
+const ICON={coordinator:'🛜',controlbox:'🎛️',thermostat:'🌡️',router:'📶',button:'🔘'};
+const TYPEPL={coordinator:'koordynator',controlbox:'listwa ECB62-ZB',thermostat:'termostat',router:'router/listwa',button:'przycisk'};
 let DATA={devices:[],health:{}};
 function bars(lqi){ // 0..255 -> 4 slupki
  const n = lqi==null?0 : Math.max(0,Math.min(4,Math.ceil(lqi/32)));
