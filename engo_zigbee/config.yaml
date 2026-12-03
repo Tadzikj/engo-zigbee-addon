@@ -1,5 +1,5 @@
 name: ENGO ZigBee Bridge
-version: "1.0.3"
+version: "1.0.4"
 slug: engo_zigbee
 description: Pasywny podsłuch termostatów ENGO/Tuya ZigBee przez sniffer CC2531 (bez chmury, bez ruszania bramki)
 url: "https://local"
@@ -21,6 +21,7 @@ panel_title: ENGO ZigBee
 usb: true
 udev: true
 full_access: true
+apparmor: false
 # Automatyczne wykorzystanie brokera MQTT z HA (dodatek Mosquitto):
 services:
   - mqtt:want

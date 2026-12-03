@@ -3,7 +3,7 @@ FROM ${BUILD_FROM}
 
 # Zaleznosci: python + kryptografia (gotowy pakiet, bez kompilacji) + whsniff do CC2531
 RUN apk add --no-cache \
-      python3 py3-pip py3-cryptography jq \
+      python3 py3-pip py3-cryptography jq coreutils \
       git build-base libusb-dev libusb \
     && python3 -m pip install --no-cache-dir --break-system-packages paho-mqtt \
     && git clone --depth 1 https://github.com/homewsn/whsniff.git /tmp/whsniff \

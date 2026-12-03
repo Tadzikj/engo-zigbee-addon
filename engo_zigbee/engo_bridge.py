@@ -610,13 +610,35 @@ def make_handler(registry):
 def frames_from_whsniff(cfg):
     """Uruchamia whsniff i zwraca nieskonczony generator ramek 802.15.4 (MPDU).
     Jesli whsniff zakonczy sie (np. sniffer chwilowo niewidoczny), restartuje go."""
+    import select
     fails = 0
     while True:
-        cmd = [cfg["whsniff_path"], "-k", "-c", str(cfg["channel"])]
+        # stdbuf -o0 wymusza niebuforowane wyjscie whsniff (inaczej pcap moze
+        # zalegac w buforze libc i nic nie dociera, mimo ze dane leca).
+        base = [cfg["whsniff_path"], "-k", "-c", str(cfg["channel"])]
+        cmd = ["stdbuf", "-o0"] + base
         print(f"[capture] start: {' '.join(cmd)}", file=sys.stderr)
-        # stderr dziedziczony -> trafia do logu dodatku (widac powod bledu whsniff)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        except FileNotFoundError:
+            # brak stdbuf - uruchom bez niego
+            proc = subprocess.Popen(base, stdout=subprocess.PIPE)
         f = proc.stdout
+        fd = f.fileno()
+        # Watchdog startu: jesli przez 20 s nie przyjdzie ANI JEDEN bajt,
+        # to znaczy ze whsniff nie czyta z donglą (dostep USB / AppArmor / zajety port).
+        r, _, _ = select.select([fd], [], [], 20)
+        if not r:
+            print("[capture] whsniff nie przysyla danych przez 20 s. "
+                  "Dongiel jest widoczny w systemie (lsusb), ale kontener go nie czyta - "
+                  "sprawdz uprawnienia USB (usb/full_access/apparmor) albo czy port nie jest zajety.",
+                  file=sys.stderr)
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            time.sleep(5)
+            continue
         gh = f.read(24)  # globalny naglowek pcap (24 B)
         if len(gh) < 24:
             print("[capture] whsniff nie wystartowal: sniffer CC2531 niewidoczny "
